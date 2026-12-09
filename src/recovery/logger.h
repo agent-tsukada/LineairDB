@@ -51,6 +51,7 @@ class Logger {
   void SetDurableEpoch(const EpochNumber);
   EpochNumber GetDurableEpochFromLog();
   WriteSetType GetRecoverySetFromLogs(const EpochNumber durable_epoch);
+  void ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set);
 
   struct LogRecord {
     struct KeyValuePair {

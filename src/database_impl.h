@@ -329,6 +329,7 @@ class Database::Impl {
 
       highest_epoch = std::max(highest_epoch, durable_epoch);
       recovery_sets = logger_.GetRecoverySetFromLogs(durable_epoch);
+      logger_.ReplaceLogsWithRecoverySet(recovery_sets);
     }
 
     if (checkpoint_manager_.IsCheckpoint()) {

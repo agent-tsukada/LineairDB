@@ -135,6 +135,71 @@ EpochNumber Logger::GetDurableEpochFromLog() {
   return epoch;
 }
 
+static inline std::vector<std::string> glob(const std::string& pat);
+
+void Logger::ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set) {
+  // After WAL recovery, the recovered state is written as the only log of
+  // the earlier runs, and the earlier thread logs are removed, before this
+  // run writes any record. Without this, (1) this run's threads, whose log
+  // file names restart at thread0.log and which open them truncating, erase
+  // the earlier runs' records on their first write, so a later recovery
+  // loses them; and (2) records of epochs above the durable epoch, which this
+  // recovery rightly skipped, stay in files this run does not reopen, and a
+  // later recovery replays them once the durable epoch has passed them.
+  LogRecords records;
+  for (const auto& snapshot : recovery_set) {
+    if (!snapshot.data_item_copy.IsInitialized()) continue;  // absent
+    LogRecord record;
+    const auto tid = snapshot.data_item_copy.transaction_id.load();
+    record.epoch = tid.epoch;  // at most the durable epoch
+    LogRecord::KeyValuePair kvp;
+    kvp.key = snapshot.key;
+    kvp.buffer = snapshot.data_item_copy.buffer.toString();
+    kvp.tid = tid;
+    kvp.table_name = snapshot.table_name;
+    record.key_value_pairs.emplace_back(std::move(kvp));
+    records.emplace_back(std::move(record));
+  }
+
+  // Not matched by "thread*" until renamed, so a crash before the rename
+  // leaves the earlier logs as they were.
+  const std::string working = WorkingDir + "/recovered.working.log";
+  const std::string recovered = WorkingDir + "/thread_recovered.log";
+  {
+    std::ofstream file(working,
+                       std::ios::out | std::ios::binary | std::ios::trunc);
+    msgpack::pack(file, records);
+    file.flush();
+    if (!file.good()) {
+      SPDLOG_ERROR("Fail to write the recovered state to {0}", working);
+      exit(EXIT_FAILURE);
+    }
+  }
+  auto sync = [](const std::string& path, int flags) {
+    int fd = open(path.c_str(), flags);
+    if (fd < 0 || fsync(fd) != 0) {
+      SPDLOG_ERROR("Fail to sync {0}, errno: {1}", path, errno);
+      exit(EXIT_FAILURE);
+    }
+    close(fd);
+  };
+  sync(working, O_RDONLY);
+  if (rename(working.c_str(), recovered.c_str()) != 0) {
+    SPDLOG_ERROR("Fail to rename {0}, errno: {1}", working, errno);
+    exit(EXIT_FAILURE);
+  }
+  sync(WorkingDir, O_RDONLY | O_DIRECTORY);
+
+  // The recovered state is now in thread_recovered.log alone; the records
+  // of epochs at most the durable epoch in the other files are in it, and
+  // the others must not be read again.
+  for (const auto& filename : glob(WorkingDir + "/thread*")) {
+    if (filename == recovered) continue;
+    std::filesystem::remove(filename);
+  }
+  sync(WorkingDir, O_RDONLY | O_DIRECTORY);
+}
+
 static inline std::vector<std::string> glob(const std::string& pat) {
   using namespace std;
   glob_t glob_result;
