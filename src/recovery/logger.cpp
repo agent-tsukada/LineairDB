@@ -87,12 +87,14 @@ void Logger::TruncateLogs(const EpochNumber checkpoint_completed_epoch) {
 
 EpochNumber Logger::FlushDurableEpoch() {
   auto min_flushed_epoch = logger_->GetMinDurableEpochForAllThreads();
+  // The durable epoch never decreases. A thread may register a flushed epoch
+  // below it (Database::Impl::EndTransaction holds the durable epoch below
+  // the epoch of a handler transaction until its record is written); that
+  // only keeps the durable epoch where it is.
   if (min_flushed_epoch == EpochFramework::THREAD_OFFLINE ||
-      min_flushed_epoch == durable_epoch_) {
+      min_flushed_epoch <= durable_epoch_) {
     return durable_epoch_;
   }
-
-  assert(durable_epoch_ < min_flushed_epoch);
 
   durable_epoch_ = min_flushed_epoch;
   char buf[20];

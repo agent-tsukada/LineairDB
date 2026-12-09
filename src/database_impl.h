@@ -147,6 +147,19 @@ class Database::Impl {
       return false;
     }
 
+    if (checkpoint_manager_.IsWAL()) {
+      // Hold the durable epoch below this transaction's epoch until its log
+      // record is in its file. This thread is not in the pool, so no flush
+      // job counts it; its record is written below, after the commit has
+      // made the transaction's writes visible and after its callback is
+      // queued. Without the hold, the durable epoch could reach the
+      // transaction's epoch in between: a crash would then recover others
+      // that read from it without it, and its callback could report
+      // Committed for a record not yet written. The epoch is at least this
+      // thread's local epoch, so one less holds it; Enqueue() (or the line
+      // after the commit) releases the hold.
+      logger_.RememberMe(epoch_framework_.GetMyThreadLocalEpoch() - 1);
+    }
     bool committed = tx.Precommit();
     if (committed) {
       tx.tx_pimpl_->PostProcessing(TxStatus::Committed);
@@ -162,6 +175,10 @@ class Database::Impl {
     } else {
       tx.tx_pimpl_->PostProcessing(TxStatus::Aborted);
       clbk(TxStatus::Aborted);
+    }
+    if (checkpoint_manager_.IsWAL()) {
+      // Release the hold (Enqueue() already did if a record was written).
+      logger_.RememberMe(EpochFramework::THREAD_OFFLINE);
     }
     epoch_framework_.MakeMeOffline();
 
