@@ -179,22 +179,31 @@ WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch) {
     size_t offset = 0;
     for (;;) {
       if (offset == buffer.size()) break;
+      // An unreadable record ends the reading of this file only. A process
+      // crash can cut the last write to a file, leaving a torn tail there;
+      // the records before it, and the other files, are still to be read
+      // (the torn tail cannot hold a record of a durable epoch, since the
+      // durable epoch is raised only after a flush has completed).
+      bool readable = true;
       try {
         auto oh = msgpack::unpack(buffer.data(), buffer.size(), offset);
         auto obj = oh.get();
         obj.convert(log_records);
       } catch (const std::bad_cast& e) {
         SPDLOG_ERROR(
-            "  Stop recovery procedure: msgpack deserialize failure on file "
-            "{0}. Some records may not be recovered.");
+            "  Unreadable record in file {0}: the rest of this file is "
+            "skipped.",
+            filename);
         SPDLOG_DEBUG("Error code: {0}", e.what());
-        return recovery_set;
+        readable = false;
       } catch (...) {
         SPDLOG_ERROR(
-            "  Stop recovery procedure: msgpack deserialize failure on file "
-            "{0}. Some records may not be recovered.");
-        return recovery_set;
+            "  Unreadable record in file {0}: the rest of this file is "
+            "skipped.",
+            filename);
+        readable = false;
       }
+      if (!readable) break;
 
       for (auto& log_record : log_records) {
         assert(0 < log_record.epoch);
@@ -208,12 +217,13 @@ WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch) {
             const size_t kvp_value_size = kvp.buffer.size();
             bool not_found = true;
             for (auto& item : recovery_set) {
-              if (item.key == kvp.key) {
+              // A key is identified by its table and its name: keys of the
+              // same name in different tables are different keys.
+              if (item.key == kvp.key && item.table_name == kvp.table_name) {
                 not_found = false;
                 if (item.data_item_copy.transaction_id.load() < kvp.tid) {
                   item.data_item_copy.Reset(kvp_value_ptr, kvp_value_size,
                                             kvp.tid);
-                  item.table_name = kvp.table_name;
 
                   SPDLOG_DEBUG(
                       "    update-> key {0}, version {1} in epoch {2} in table "

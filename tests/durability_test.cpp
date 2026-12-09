@@ -19,10 +19,13 @@
 #include <lineairdb/transaction.h>
 #include <lineairdb/tx_status.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -465,6 +468,78 @@ TEST_P(DurabilityTest, RecoveryWithNamedTable) {
                              }});
 }
 
+TEST_P(DurabilityTest, RecoveryKeepsSameKeyInTwoTables) {
+  // A key of the same name in two tables is two keys; recovery must keep
+  // both.
+  const LineairDB::Config config = db_->GetConfig();
+  db_->CreateTable("t1");
+  db_->CreateTable("t2");
+  TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                               ASSERT_TRUE(tx.SetTable("t1"));
+                               tx.Write<int>("k", 1);
+                               ASSERT_TRUE(tx.SetTable("t2"));
+                               tx.Write<int>("k", 2);
+                             }});
+  db_->Fence();
+
+  db_.reset(nullptr);
+  db_ = std::make_unique<LineairDB::Database>(config);
+
+  TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                               ASSERT_TRUE(tx.SetTable("t1"));
+                               auto k1 = tx.Read<int>("k");
+                               ASSERT_TRUE(k1.has_value());
+                               ASSERT_EQ(k1.value(), 1);
+                               ASSERT_TRUE(tx.SetTable("t2"));
+                               auto k2 = tx.Read<int>("k");
+                               ASSERT_TRUE(k2.has_value());
+                               ASSERT_EQ(k2.value(), 2);
+                             }});
+}
+
+TEST_P(DurabilityTest, RecoveryReadsPastATornTail) {
+  // A crash can cut the last write to a log file and leave a torn record at
+  // its end. Recovery must still read the whole records before it and the
+  // other log files.
+  const LineairDB::Config config = db_->GetConfig();
+  constexpr int kKeys = 200;
+  for (int i = 0; i < kKeys; i++) {
+    db_->ExecuteTransaction(
+        [i](LineairDB::Transaction& tx) {
+          tx.Write<int>("key" + std::to_string(i), i);
+        },
+        [](auto) {});
+  }
+  db_->Fence();
+  db_.reset(nullptr);
+
+  // Append the first byte of a msgpack array of three elements to the first
+  // non-empty log file in name order: an unreadable record at its end.
+  std::vector<std::string> logs;
+  for (auto& entry : std::filesystem::directory_iterator(config.work_dir)) {
+    const auto name = entry.path().filename().string();
+    if (name.rfind("thread", 0) == 0 && entry.file_size() > 0)
+      logs.push_back(entry.path().string());
+  }
+  ASSERT_FALSE(logs.empty());
+  std::sort(logs.begin(), logs.end());
+  {
+    std::ofstream torn(logs.front(), std::ios::binary | std::ios::app);
+    const char header = static_cast<char>(0x93);
+    torn.write(&header, 1);
+  }
+
+  db_ = std::make_unique<LineairDB::Database>(config);
+  TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                               for (int i = 0; i < kKeys; i++) {
+                                 auto v =
+                                     tx.Read<int>("key" + std::to_string(i));
+                                 ASSERT_TRUE(v.has_value()) << "key" << i;
+                                 ASSERT_EQ(v.value(), i);
+                               }
+                             }});
+}
+
 TEST_P(DurabilityTest, TwoPhaseLockingDestructorGracefulShutdown) {
   LineairDB::Config config = db_->GetConfig();
   config.concurrency_control_protocol =
@@ -520,5 +595,6 @@ TEST_P(DurabilityTest, ShortLivedThreadsDoNotBlockEpochAdvancement) {
 
 INSTANTIATE_TEST_SUITE_P(
     ConcurrencyControlProtocols, DurabilityTest,
-    ::testing::Values(LineairDB::Config::ConcurrencyControl::SiloNWR,
+    ::testing::Values(LineairDB::Config::ConcurrencyControl::Silo,
+                      LineairDB::Config::ConcurrencyControl::SiloNWR,
                       LineairDB::Config::ConcurrencyControl::TwoPhaseLocking));
