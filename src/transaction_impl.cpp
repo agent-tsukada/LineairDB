@@ -187,7 +187,18 @@ void Transaction::Impl::Update(const std::string_view key,
   }
 
   auto* index_leaf = current_table_->GetPrimaryIndex().Get(key);
-  if (index_leaf == nullptr || !index_leaf->IsInitialized()) {
+  if (index_leaf == nullptr) {
+    Abort();
+    return;
+  }
+
+  // The existence check is a Read, so that it enters the read set and is
+  // validated at commit. Looking at the item directly is not validated: a
+  // concurrent Delete() that commits after the look and before this
+  // transaction's commit would go unseen, and the key would come back with
+  // this Update's value.
+  const auto existing = Read(key);
+  if (existing.first == nullptr) {
     Abort();
     return;
   }

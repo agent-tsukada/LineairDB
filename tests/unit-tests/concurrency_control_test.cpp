@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -198,6 +199,53 @@ TEST_P(ConcurrencyControlTest, ConcurrentDeleteAndRead) {
 
   ASSERT_TRUE(alice_deleted)
       << "alice still existed after " << kMaxRetry << " retries.";
+}
+
+TEST_P(ConcurrencyControlTest, UpdateRacingCommittedDelete) {
+  // A updates alice; before A commits, B deletes alice and commits. A must
+  // not then commit and bring alice back: the outcome must be that of a
+  // serial order (A then B: alice absent; A alone: 2; B alone: absent).
+  TestHelper::DoTransactions(db_.get(), {[](LineairDB::Transaction& tx) {
+                               tx.Write<int>("alice", 1);
+                             }});
+  db_->Fence();
+  // Let the range index apply the write before the delete looks for it.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  std::promise<void> updated, deleted;
+  auto updated_future = updated.get_future();
+  auto deleted_future = deleted.get_future();
+  bool a_committed = false;
+  std::thread a([&]() {
+    auto& tx = db_->BeginTransaction();
+    tx.Update<int>("alice", 2);
+    updated.set_value();
+    deleted_future.wait();
+    a_committed = db_->EndTransaction(tx, [](auto) {});
+  });
+  updated_future.wait();
+  bool b_committed;
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Delete("alice");
+    b_committed = db_->EndTransaction(tx, [](auto) {});
+  }
+  deleted.set_value();
+  a.join();
+  db_->Fence();
+
+  std::optional<int> alice;
+  TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                               auto result = tx.Read<int>("alice");
+                               if (result.has_value()) alice = result.value();
+                             }});
+  if (a_committed && !b_committed) {
+    ASSERT_TRUE(alice.has_value());
+    ASSERT_EQ(alice.value(), 2);
+  } else if (b_committed) {
+    // B alone, or A then B (A's write before B's delete).
+    ASSERT_FALSE(alice.has_value());
+  }
 }
 
 TEST_P(ConcurrencyControlTest, AvoidingWriteSkewAnomaly) {
