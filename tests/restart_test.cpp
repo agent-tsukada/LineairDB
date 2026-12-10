@@ -1,7 +1,8 @@
-// WAL across more than one restart. Each run is a process of its own, as a
-// real restart is: LineairDB numbers its thread log files per process, so
+// Recovery after crashes and restarts. Each run is a process of its own, as
+// a real restart is: LineairDB numbers its thread log files per process, so
 // restarting a Database within one process writes to other files and does
-// not show what a restart does.
+// not show what a restart does; and a crash is a process leaving by _exit,
+// since destroying a Database writes a final checkpoint.
 
 #include <lineairdb/config.h>
 #include <lineairdb/database.h>
@@ -168,6 +169,110 @@ TEST_P(RestartTest, RecoveredStateIsKeptByTheNextRecovery) {
       << ", z " << ((seen & 2) ? "present" : "absent") << "; run 3 base "
       << ((seen_again & 1) ? "present" : "absent") << ", z "
       << ((seen_again & 2) ? "present" : "absent");
+}
+
+TEST_P(RestartTest, RecoveryRestoresTheValueCommittedLast) {
+  // A begins and stays open across epochs; B writes x and commits; then A
+  // writes x and commits. Whatever the protocol made of it, the value after
+  // a crash and recovery must be the value the database held before.
+  const int before = InChild([&]() {
+    auto* db = new LineairDB::Database(config_);
+    std::atomic<int> phase{0};
+    std::thread a([&]() {
+      auto& tx = db->BeginTransaction();
+      phase = 1;
+      while (phase.load() != 2) std::this_thread::yield();
+      tx.Write<int>("x", 1);
+      db->EndTransaction(tx, [](auto) {});
+    });
+    while (phase.load() != 1) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));  // epochs on
+    WriteOnCaller(*db, "x", 2);
+    phase = 2;
+    a.join();
+    WaitForDurability(*db);
+    const auto x = ReadOnCaller(*db, "x");
+    _exit(x.has_value() ? x.value() : 0);  // crash
+    return 0;
+  });
+  ASSERT_TRUE(before == 1 || before == 2) << before;
+  ASSERT_EQ(before, InChild([&]() {
+              auto* db = new LineairDB::Database(config_);
+              const auto x = ReadOnCaller(*db, "x");
+              _exit(x.has_value() ? x.value() : 0);
+              return 0;
+            }));
+}
+
+TEST_P(RestartTest, CheckpointIsAConsistentPrefix) {
+  // Checkpoints only. TB begins before a round starts; TA writes y = 5 in the
+  // round's epoch; TB reads y and writes x = y. The checkpoint must not hold
+  // TB's x = 5 without TA's y = 5, which TB read; and TA, if acknowledged,
+  // must be in it.
+  config_.durability = LineairDB::Config::DurabilityStrategy::Checkpoint;
+  config_.checkpoint_period = 0;
+  for (int trial = 0; trial < 3; trial++) {
+    std::filesystem::remove_all(config_.work_dir);
+    const int acknowledged = InChild([&]() {
+      auto* db = new LineairDB::Database(config_);
+      {
+        auto& tx = db->BeginTransaction();
+        tx.Write<int>("x", 0);
+        tx.Write<int>("y", 0);
+        tx.Write<int>("d", 0);
+        db->EndTransaction(tx, [](auto) {});
+      }
+      db->WaitForCheckpoint();
+      db->WaitForCheckpoint();
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));  // idle
+      std::atomic<int> a_status{-1};
+      std::atomic<bool> b_began{false}, go{false};
+      std::thread b([&]() {
+        auto& tx = db->BeginTransaction();
+        b_began = true;
+        while (!go.load()) std::this_thread::yield();
+        auto y = tx.Read<int>("y");
+        tx.Write<int>("x", y.has_value() ? y.value() : -2);
+        db->EndTransaction(tx, [](auto) {});
+      });
+      while (!b_began.load()) std::this_thread::yield();
+      WriteOnCaller(*db, "d", 1);  // starts a round at the next tick
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      std::thread a([&]() {
+        auto& tx = db->BeginTransaction();
+        tx.Write<int>("y", 5);
+        db->EndTransaction(tx, [&](auto s) { a_status = static_cast<int>(s); });
+      });
+      a.join();
+      go = true;
+      b.join();
+      db->WaitForCheckpoint();
+      for (int i = 0; i < 60 && a_status.load() < 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      _exit(a_status.load() == static_cast<int>(LineairDB::TxStatus::Committed)
+                ? 1
+                : 0);  // crash
+      return 0;
+    });
+    ASSERT_GE(acknowledged, 0);
+    const int recovered = InChild([&]() {
+      auto* db = new LineairDB::Database(config_);
+      const auto x = ReadOnCaller(*db, "x");
+      const auto y = ReadOnCaller(*db, "y");
+      int status = 0;
+      if (x == std::optional<int>(5) && y == std::optional<int>(0)) status |= 1;
+      if (y == std::optional<int>(0)) status |= 2;
+      _exit(status);
+      return 0;
+    });
+    ASSERT_GE(recovered, 0);
+    ASSERT_FALSE(recovered & 1)
+        << "the checkpoint holds x = 5, read from y = 5, but y = 0";
+    if (acknowledged == 1) {
+      ASSERT_FALSE(recovered & 2) << "y = 5 was acknowledged, then lost";
+    }
+  }
 }
 
 const std::array<std::string, 3> RestartProtocols{"Silo", "SiloNWR", "2PL"};

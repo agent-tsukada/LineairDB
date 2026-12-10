@@ -134,8 +134,16 @@ void CPRManager::Stop() {
 // epoch (see GetSmallestEpoch in epoch_framework.hpp) -- gives the same
 // guarantee for free, one epoch tick after a round starts.
 //
-// Called once per epoch tick (Database::Impl::EventsOnEpochIsUpdated),
-// always from the same thread.
+// Called by the epoch writer once it has decided to advance the global epoch
+// to new_epoch and before it does (Database::Impl::BeforeEpochAdvances),
+// always from the same thread. A round started here, of version new_epoch,
+// is visible to every transaction of epoch new_epoch or later: none has gone
+// online at that epoch yet. (Started after the advance, a transaction of
+// epoch new_epoch could commit before it, unprotected, and its write would
+// leak into a checkpoint meant to hold the epochs below new_epoch.) The next
+// call, at the advance to new_epoch + 1, is made when no thread is online
+// at an epoch below new_epoch: every transaction of the round has ended, and
+// the drain can start.
 void CPRManager::RotateDirtySets(EpochNumber new_epoch) {
   switch (phase_.load(std::memory_order_acquire)) {
     case Phase::REST: {
@@ -147,10 +155,16 @@ void CPRManager::RotateDirtySets(EpochNumber new_epoch) {
       if (!period_elapsed) return;
       if (!has_dirty_writes_.exchange(false)) {
         // No writes since the last round -- nothing to drain, just advance
-        // durable_epoch_.
+        // durable_epoch_. Not to new_epoch: the global epoch is still
+        // new_epoch - 1 here, a transaction of that epoch may still be
+        // committing, and its write would set has_dirty_writes_ only after
+        // this test. Every transaction of an epoch up to new_epoch - 2 has
+        // ended, and wrote nothing since the last round (or it would have set
+        // the flag), so the checkpoint holds the epochs below new_epoch - 1.
+        const EpochNumber covered = new_epoch >= 1 ? new_epoch - 1 : 0;
         auto curr = durable_epoch_.load();
-        while (curr < new_epoch &&
-               !durable_epoch_.compare_exchange_weak(curr, new_epoch)) {
+        while (curr < covered &&
+               !durable_epoch_.compare_exchange_weak(curr, covered)) {
         }
         return;
       }
@@ -191,17 +205,12 @@ void CPRManager::PrecommitWriteSet(const WriteSetType& write_set,
   if (!IsCheckpoint() || write_set.empty()) return;
   has_dirty_writes_.store(true, std::memory_order_relaxed);
 
-  // Silo/SiloNWR only: item->buffer isn't mutated until after this call (see
-  // silo_nwr.hpp's Precommit()), so this is the right place to take the
-  // stable copy. 2PL already took it earlier, from Write() itself (it
-  // mutates item->buffer immediately) -- protecting again here could, if a
-  // round starts in between, capture 2PL's own new value instead of the
-  // pre-round one.
-  if (config_.concurrency_control_protocol !=
-      Config::ConcurrencyControl::TwoPhaseLocking) {
-    for (auto& snapshot : write_set) {
-      ProtectStableCopy(snapshot.index_cache, current_epoch);
-    }
+  // item->buffer isn't mutated until after this call, under every protocol
+  // (see Precommit() of silo_nwr.hpp and two_phase_locking.hpp), and
+  // current_epoch is the epoch the transaction commits in, so this is the
+  // right place to take the stable copy.
+  for (auto& snapshot : write_set) {
+    ProtectStableCopy(snapshot.index_cache, current_epoch);
   }
 
   auto* ds = tls_.Get();

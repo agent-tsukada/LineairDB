@@ -248,6 +248,22 @@ TEST_P(ConcurrencyControlTest, UpdateRacingCommittedDelete) {
   }
 }
 
+TEST_P(ConcurrencyControlTest, ReadInOneTableThenWriteTheSameKeyInAnother) {
+  // The same key in two tables is two items. Reading it in one table and
+  // then writing it in the other, with no other transaction running, must
+  // commit (2PL took the write for a read-modify-write of the item read and
+  // tried to upgrade a lock it did not hold).
+  ASSERT_TRUE(db_->CreateTable("t1"));
+  ASSERT_TRUE(db_->CreateTable("t2"));
+  db_->Fence();
+  auto& tx = db_->BeginTransaction();
+  ASSERT_TRUE(tx.SetTable("t1"));
+  tx.Read<int>("k");
+  ASSERT_TRUE(tx.SetTable("t2"));
+  tx.Write<int>("k", 1);
+  ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+}
+
 TEST_P(ConcurrencyControlTest, AvoidingWriteSkewAnomaly) {
   /** initialize **/
   TestHelper::DoTransactions(db_.get(), {[](LineairDB::Transaction& tx) {

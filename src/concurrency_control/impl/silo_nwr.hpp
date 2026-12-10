@@ -140,10 +140,6 @@ class SiloNWRTyped final : public ConcurrencyControlBase {
         }
       }
     }
-    const auto my_epoch = tx_ref_.epoch_framework_ref_.GetMyThreadLocalEpoch();
-    tx_ref_.checkpoint_manager_ref_.OnPrecommit(tx_ref_.write_set_ref_,
-                                                my_epoch);
-
     /** Update Metadata for NWR **/
     if constexpr (EnableNWR) {
       UpdatePivotObjects();
@@ -154,8 +150,6 @@ class SiloNWRTyped final : public ConcurrencyControlBase {
 
     /** Validation Phase **/
     if (!AntiDependencyValidation()) {
-      tx_ref_.checkpoint_manager_ref_.OnAbort(tx_ref_.write_set_ref_);
-
       // if validation failed, unlock all objects
       for (auto& snapshot : tx_ref_.write_set_ref_) {
         auto current = snapshot.index_cache->transaction_id.load();
@@ -164,6 +158,17 @@ class SiloNWRTyped final : public ConcurrencyControlBase {
       }
       return false;
     }
+
+    // The checkpoint sees the transaction at the epoch it commits in, the
+    // one read just above (and given to its version in PostProcessing()),
+    // not the one it began in: a round of version V must take the
+    // before-image of every item written by a transaction of epoch V or
+    // later. With the begin epoch, a transaction that began before the round
+    // but read a value written in it would be checkpointed without its
+    // source, and the checkpoint would not be a consistent prefix.
+    tx_ref_.checkpoint_manager_ref_.OnPrecommit(
+        tx_ref_.write_set_ref_,
+        tx_ref_.epoch_framework_ref_.GetMyThreadLocalEpoch());
 
     /** Buffer Update **/
     for (auto& snapshot : tx_ref_.write_set_ref_) {

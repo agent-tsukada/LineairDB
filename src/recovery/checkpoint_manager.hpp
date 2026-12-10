@@ -123,9 +123,8 @@ class CPRManager {
 
   // Takes a per-item stable copy (before-image) for the current round, if
   // this item hasn't already got one and current_epoch could belong to this
-  // round or a later one. Called from PrecommitWriteSet for Silo/SiloNWR,
-  // and directly from TwoPhaseLockingImpl::Write() for 2PL (which mutates
-  // item->buffer immediately, so it must protect earlier than Precommit()).
+  // round or a later one. Called from PrecommitWriteSet, with the epoch the
+  // transaction commits in, before the item's buffer is written.
   void ProtectStableCopy(DataItem* item, EpochNumber current_epoch);
 
   // --- Recovery ---

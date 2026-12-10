@@ -69,29 +69,32 @@ class TwoPhaseLockingImpl final : public ConcurrencyControlBase {
 
     return snapshot_item;
   };
-  void Write(const std::string_view key, const std::byte* const value,
-             const size_t size, DataItem* index_leaf) final override {
+  /**
+   * Takes the item's exclusive lock (no-wait). The value is not written to
+   * the item here: it stays in the transaction's write set and is installed
+   * by Precommit(), at the commit epoch, as Silo does. Other transactions
+   * cannot see the difference (the lock keeps them out until the commit),
+   * and the checkpoint's before-image and the version are then taken at the
+   * epoch the transaction commits in, not the one it began in.
+   */
+  void Write(const std::string_view, const std::byte* const, const size_t,
+             DataItem* index_leaf) final override {
     assert(index_leaf != nullptr);
 
     auto& rw_lock = index_leaf->GetRWLockRef();
-    bool is_read_modify_write = false;
-    for (auto& item : tx_ref_.read_set_ref_) {
-      if (item.key == key) {
-        is_read_modify_write = true;
-        break;
-      }
-    }
+    using LockType = std::remove_reference<decltype(rw_lock)>::type::LockType;
 
+    // Upgrade only a shared lock this transaction holds on this very item.
+    // Looking for the key in the read set is not enough: the same key in
+    // another table is another item, and upgrading a lock not held would fail,
+    // or take over another reader's lock.
     bool lock_acquired = false;
-    if (is_read_modify_write) {
-      // it has already been acquired shared lock. request upgrade.
-      assert(read_lock_set_.find(index_leaf) != read_lock_set_.end());
-      lock_acquired = rw_lock.TryLock(
-          std::remove_reference<decltype(rw_lock)>::type::LockType::Upgrade);
-      if (lock_acquired) read_lock_set_.erase(index_leaf);
+    auto held = read_lock_set_.find(index_leaf);
+    if (held != read_lock_set_.end()) {
+      lock_acquired = rw_lock.TryLock(LockType::Upgrade);
+      if (lock_acquired) read_lock_set_.erase(held);
     } else {
-      lock_acquired = rw_lock.TryLock(
-          std::remove_reference<decltype(rw_lock)>::type::LockType::Exclusive);
+      lock_acquired = rw_lock.TryLock(LockType::Exclusive);
     }
     if (!lock_acquired) {
       if constexpr (deadlock_avoidance_type == DeadLockAvoidanceType::NoWait) {
@@ -103,85 +106,78 @@ class TwoPhaseLockingImpl final : public ConcurrencyControlBase {
         exit(EXIT_FAILURE);
       }
     }
-
-    auto copy_for_undo = *index_leaf;
-    undo_set_.emplace_back(std::make_pair(index_leaf, copy_for_undo));
-
-    // 2PL mutates item->buffer immediately (unlike Silo/SiloNWR, which wait
-    // until Precommit()), so a checkpoint round's stable copy must be taken
-    // here, before this write lands. GetMyThreadLocalEpoch() is frozen since
-    // MakeMeOnline(), so it matches what Precommit() will use later; the
-    // write lock acquired above already serializes this against other
-    // writers to the same item.
-    tx_ref_.checkpoint_manager_ref_.ProtectStableCopy(
-        index_leaf, tx_ref_.epoch_framework_ref_.GetMyThreadLocalEpoch());
-
-    index_leaf->Reset(value, size);
+    write_lock_set_.push_back(index_leaf);
   };
 
   void Abort() final override {
     if (tx_ref_.current_status_ref_ == TxStatus::Aborted) {
-      // User abort or Sysabort on the commit request
-      Undo();
-    } else {
-      // Sysabort on acquiring lockings
-      tx_ref_.current_status_ref_ = TxStatus::Aborted;
-      Undo();
-      PostProcessing(TxStatus::Aborted);
+      // User abort or Sysabort on the commit request: the caller unlocks.
+      return;
     }
+    // Sysabort on acquiring lockings
+    tx_ref_.current_status_ref_ = TxStatus::Aborted;
+    PostProcessing(TxStatus::Aborted);
   };
+
   bool Precommit() final override {
+    // Every lock is held: this is the transaction's place in the serial
+    // order. Its epoch is read now, not at its start: a later transaction
+    // that conflicts with it takes the conflicting lock after this one
+    // releases it, and so reads a global epoch at least this one. Serial
+    // order then never goes against epoch order, which recovery (the largest
+    // version per key wins; a durable epoch keeps a prefix) relies on.
+    tx_ref_.epoch_framework_ref_.MakeMeOffline();
+    tx_ref_.epoch_framework_ref_.MakeMeOnline();
     const EpochNumber my_epoch =
         tx_ref_.epoch_framework_ref_.GetMyThreadLocalEpoch();
+
     for (auto& snapshot : tx_ref_.write_set_ref_) {
       auto* item = snapshot.index_cache;
       assert(item != nullptr);
-      auto current_tid = item->transaction_id.load();
+      // The item's version is that of the previous writer, which committed
+      // at an epoch at most my_epoch (it released the lock before this
+      // transaction took it). The first version of an epoch is {e, 2}, as
+      // under Silo: {e, 0} would tie with a checkpoint's tag.
+      const auto current_tid = item->transaction_id.load();
       TransactionId new_tid;
-      if (my_epoch != current_tid.epoch) {
-        new_tid = {my_epoch, 0};
-      } else {
+      if (current_tid.epoch == my_epoch) {
         new_tid = {my_epoch, current_tid.tid + 2};
+      } else {
+        new_tid = {my_epoch, 2};
       }
       snapshot.data_item_copy.transaction_id.store(new_tid);
     }
 
+    // Before-images for a checkpoint round, then the install.
     tx_ref_.checkpoint_manager_ref_.OnPrecommit(tx_ref_.write_set_ref_,
                                                 my_epoch);
+    for (auto& snapshot : tx_ref_.write_set_ref_) {
+      *snapshot.index_cache = snapshot.data_item_copy;
+    }
     return true;
   };
 
   void PostProcessing(TxStatus status) final override {
-    if (status == TxStatus::Committed) {
-      for (auto& snapshot : tx_ref_.write_set_ref_) {
-        auto* item = snapshot.index_cache;
-        assert(item != nullptr);
-        item->transaction_id.store(
-            snapshot.data_item_copy.transaction_id.load());
-      }
-    } else if (status == TxStatus::Aborted) {
+    if (status == TxStatus::Aborted) {
       tx_ref_.checkpoint_manager_ref_.OnAbort(tx_ref_.write_set_ref_);
     }
     UnlockAll();
   }
 
  private:
-  void Undo() {
-    for (auto& item : undo_set_) {
-      item.first->Reset(item.second.value(), item.second.size());
-    }
-  }
   void UnlockAll() {
     for (auto* item : read_lock_set_) {
       item->GetRWLockRef().UnLock();
     }
-    for (auto& item : undo_set_) {
-      item.first->GetRWLockRef().UnLock();
+    for (auto* item : write_lock_set_) {
+      item->GetRWLockRef().UnLock();
     }
+    read_lock_set_.clear();
+    write_lock_set_.clear();
   }
 
  private:
-  std::vector<std::pair<DataItem*, DataItem>> undo_set_;
+  std::vector<DataItem*> write_lock_set_;
   std::set<DataItem*> read_lock_set_;
 };
 

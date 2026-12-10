@@ -50,12 +50,22 @@ class EpochFramework {
         stop_(false),
         global_epoch_(1),
         epoch_writer_([=]() { EpochWriterJob(epoch_duration_ms); }) {}
+  /**
+   * @param pt called after each advance of the global epoch, with the epoch
+   * before it.
+   * @param before called at each advance, with the epoch about to be
+   * reached, after the decision to advance and before the global epoch
+   * changes: no thread is then online at an epoch below the current global
+   * epoch, and none is yet at the new one.
+   */
   EpochFramework(size_t epoch_duration_ms,
-                 std::function<void(EpochNumber)>&& pt)
+                 std::function<void(EpochNumber)>&& pt,
+                 std::function<void(EpochNumber)>&& before = nullptr)
       : start_(false),
         stop_(false),
         global_epoch_(1),
         publish_target_(pt),
+        before_advance_(before),
         epoch_writer_([=]() { EpochWriterJob(epoch_duration_ms); }) {}
 
   ~EpochFramework() { Stop(); }
@@ -152,6 +162,7 @@ class EpochFramework {
       EpochNumber min_epoch = GetSmallestEpoch();
       EpochNumber old_epoch = global_epoch_;
       if (min_epoch == THREAD_OFFLINE || min_epoch == old_epoch) {
+        if (before_advance_) before_advance_(old_epoch + 1);
         EpochNumber updated = global_epoch_.fetch_add(1);
         if (publish_target_) publish_target_(updated);
       }
@@ -164,6 +175,7 @@ class EpochFramework {
   std::atomic<bool> stop_;
   std::atomic<EpochNumber> global_epoch_;
   const std::function<void(EpochNumber)> publish_target_;
+  const std::function<void(EpochNumber)> before_advance_;
   std::thread epoch_writer_;
   ThreadKeyStorage<std::atomic<EpochNumber>> tls_;
 };

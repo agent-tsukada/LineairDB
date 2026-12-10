@@ -46,7 +46,8 @@ class Database::Impl {
       : config_(c),
         logger_(config_),
         callback_manager_(config_),
-        epoch_framework_(config_.epoch_duration_ms, EventsOnEpochIsUpdated()),
+        epoch_framework_(config_.epoch_duration_ms, EventsOnEpochIsUpdated(),
+                         BeforeEpochAdvances()),
         checkpoint_manager_(config_, table_dictionary_, epoch_framework_),
         thread_pool_(config_.max_thread) {
     if (Database::Impl::CurrentDBInstance == nullptr) {
@@ -277,12 +278,19 @@ class Database::Impl {
   }
   const Config& GetConfig() const { return config_; }
 
+  // NOTE: Called by a special thread managed by EpochFramework, before the
+  // global epoch advances to new_epoch (see CPRManager::RotateDirtySets).
+  std::function<void(EpochNumber)> BeforeEpochAdvances() {
+    return [&](EpochNumber new_epoch) {
+      if (checkpoint_manager_.IsCheckpoint()) {
+        checkpoint_manager_.RotateDirtySets(new_epoch);
+      }
+    };
+  }
+
   // NOTE: Called by a special thread managed by EpochFramework.
   std::function<void(EpochNumber)> EventsOnEpochIsUpdated() {
     return [&](EpochNumber old_epoch) {
-      if (checkpoint_manager_.IsCheckpoint()) {
-        checkpoint_manager_.RotateDirtySets(old_epoch + 1);
-      }
       // Logging
       if (checkpoint_manager_.IsWAL()) {
         thread_pool_.EnqueueForAllThreads(
