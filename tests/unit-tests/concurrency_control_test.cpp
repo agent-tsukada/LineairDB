@@ -264,6 +264,56 @@ TEST_P(ConcurrencyControlTest, ReadInOneTableThenWriteTheSameKeyInAnother) {
   ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
 }
 
+TEST_P(ConcurrencyControlTest, ReadersOfAValueThatChangesSize) {
+  // Writers replace a value by one of another size while readers read it.
+  // A reader must never see a mix of the two, and (under AddressSanitizer)
+  // must never read memory the writer has freed: Silo's optimistic read
+  // copies the value while a writer may be installing a new one.
+  const std::string small(8, 'a');
+  const std::string large(4096, 'b');
+  auto write = [&](const std::string& v) {
+    return [&, v](LineairDB::Transaction& tx) {
+      tx.Write("k", reinterpret_cast<const std::byte*>(v.data()), v.size());
+    };
+  };
+  TestHelper::DoTransactions(db_.get(), {write(small)});
+  db_->Fence();
+
+  std::atomic<bool> stop{false};
+  std::atomic<size_t> torn{0};
+  std::vector<std::thread> threads;
+  for (int w = 0; w < 2; w++) {
+    threads.emplace_back([&, w]() {
+      for (int i = 0; !stop.load(); i++) {
+        auto& tx = db_->BeginTransaction();
+        const auto& v = (i + w) % 2 == 0 ? large : small;
+        tx.Write("k", reinterpret_cast<const std::byte*>(v.data()), v.size());
+        db_->EndTransaction(tx, [](auto) {});
+      }
+    });
+  }
+  for (int r = 0; r < 2; r++) {
+    threads.emplace_back([&]() {
+      while (!stop.load()) {
+        auto& tx = db_->BeginTransaction();
+        auto [bytes, size] = tx.Read("k");
+        std::string seen;
+        if (bytes != nullptr) {
+          seen.assign(reinterpret_cast<const char*>(bytes), size);
+        }
+        if (db_->EndTransaction(tx, [](auto) {}) && seen != small &&
+            seen != large) {
+          torn++;
+        }
+      }
+    });
+  }
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  stop = true;
+  for (auto& t : threads) t.join();
+  ASSERT_EQ(0u, torn.load());
+}
+
 TEST_P(ConcurrencyControlTest, AvoidingWriteSkewAnomaly) {
   /** initialize **/
   TestHelper::DoTransactions(db_.get(), {[](LineairDB::Transaction& tx) {

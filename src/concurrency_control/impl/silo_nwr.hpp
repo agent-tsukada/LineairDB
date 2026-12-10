@@ -77,6 +77,10 @@ class SiloNWRTyped final : public ConcurrencyControlBase {
 
       snapshot = *index_leaf;
 
+      // The copy's loads (relaxed) come before the version is read again: a
+      // writer that changed the value between the two reads of the version
+      // is then seen, and the possibly torn copy discarded (a seqlock).
+      std::atomic_thread_fence(std::memory_order_acquire);
       if (index_leaf->transaction_id.load() == tx_id) {
         validation_set_.push_back({index_leaf, tx_id});
         return snapshot;

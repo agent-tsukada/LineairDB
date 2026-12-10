@@ -34,6 +34,7 @@
 #include "util/backoff.hpp"
 #include "util/epoch_framework.hpp"
 #include "util/logger.hpp"
+#include "util/reclaimer.h"
 
 namespace LineairDB {
 class Database::Impl {
@@ -48,6 +49,7 @@ class Database::Impl {
         callback_manager_(config_),
         epoch_framework_(config_.epoch_duration_ms, EventsOnEpochIsUpdated(),
                          BeforeEpochAdvances()),
+        reclaimer_(epoch_framework_),
         checkpoint_manager_(config_, table_dictionary_, epoch_framework_),
         thread_pool_(config_.max_thread) {
     if (Database::Impl::CurrentDBInstance == nullptr) {
@@ -416,6 +418,8 @@ class Database::Impl {
   Recovery::Logger logger_;
   Callback::CallbackManager callback_manager_;
   EpochFramework epoch_framework_;
+  // Destroyed after the tables and the thread pool, declared later.
+  Reclaimer reclaimer_;
   TableDictionary table_dictionary_;
   std::atomic<size_t> executing_{0};
   std::atomic<size_t> unacknowledged_{0};
