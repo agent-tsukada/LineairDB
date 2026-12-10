@@ -3,8 +3,10 @@
 #include <lineairdb/transaction.h>
 #include <lineairdb/tx_status.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 
 #include "../test_helper.hpp"
@@ -220,4 +222,59 @@ TEST_F(PrecisionLockingIndexTest, ConcurrentInsertMustAbortDuringScan) {
   EXPECT_FALSE(insert_succeeded.load())
       << "The insert transaction should have aborted due to the concurrent "
          "scan predicate";
+}
+TEST_F(PrecisionLockingIndexTest, WriteOfNewKeyMustNotCommitAPhantom) {
+  // T1 scans an empty range and then writes x; T2 reads x (absent) and
+  // writes a new key inside T1's range with Write() (an upsert). If both
+  // commit, T1 must precede T2 (its scan missed m5) and T2 must precede T1
+  // (it read x as absent): no serial order. One of them must abort, as it
+  // does when T2 uses Insert().
+  std::atomic<int> phase{0};
+  bool t1_committed = false;
+  bool t2_committed = false;
+  std::thread t1([&] {
+    auto& tx = db_->BeginTransaction();
+    tx.Scan<int>("m0", "m9", [](std::string_view, int) { return false; });
+    phase.store(1);
+    while (phase.load() != 2) std::this_thread::yield();
+    tx.Write<int>("x", 1);
+    t1_committed = db_->EndTransaction(tx, [](auto) {});
+  });
+  std::thread t2([&] {
+    while (phase.load() != 1) std::this_thread::yield();
+    auto& tx = db_->BeginTransaction();
+    tx.Read<int>("x");
+    tx.Write<int>("m5", 5);
+    t2_committed = db_->EndTransaction(tx, [](auto) {});
+    phase.store(2);
+  });
+  t1.join();
+  t2.join();
+  ASSERT_FALSE(t1_committed && t2_committed);
+}
+
+TEST_F(PrecisionLockingIndexTest, ScanAfterAnInsertionOnTheSameThread) {
+  // Two handler transactions in a row on one thread. The second must not
+  // take the first's pending insertion for its own: its scan either sees b
+  // or fails (a phantom check), but never misses b and commits.
+  for (int round = 0; round < 20; round++) {
+    const std::string b = "b" + std::to_string(round);
+    {
+      auto& tx = db_->BeginTransaction();
+      tx.Insert<int>(b, 1);
+      ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+    }
+    bool seen = false;
+    auto& tx = db_->BeginTransaction();
+    auto count = tx.Scan<int>("a", "c", [&](std::string_view key, int) {
+      if (key == b) seen = true;
+      return false;
+    });
+    const bool committed = db_->EndTransaction(tx, [](auto) {});
+    if (count.has_value() && committed) {
+      ASSERT_TRUE(seen) << b << " committed before the scan began";
+    }
+    // Let this round's scan predicate expire before the next insertion.
+    db_->Fence();
+  }
 }

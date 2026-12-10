@@ -22,6 +22,9 @@
 namespace LineairDB {
 
 using EpochNumber = uint32_t;
+// Identifies a transaction among all of a process's transactions; never
+// reused. 0 means no transaction.
+using TransactionIdentifier = uint64_t;
 
 }  // namespace LineairDB
 

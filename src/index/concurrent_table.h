@@ -38,18 +38,20 @@ class ConcurrentTable {
                   WriteSetType recovery_set = WriteSetType());
 
   DataItem* Get(const std::string_view key);
+  // Returns the key's item, creating a blank (absent) one if there is none.
   DataItem* GetOrInsert(const std::string_view key);
+  // See HashTableWithPrecisionLockingIndex::RegisterInsertion.
+  bool RegisterInsertion(const std::string_view key, DataItem* item,
+                         const TransactionIdentifier owner);
   bool Put(const std::string_view key, DataItem&& value);
   void ForEach(std::function<bool(std::string_view, DataItem&)>);
   std::optional<size_t> Scan(const std::string_view begin,
                              const std::optional<std::string_view> end,
-                             std::function<bool(std::string_view)> operation);
+                             std::function<bool(std::string_view)> operation,
+                             const TransactionIdentifier owner = 0);
   std::optional<size_t> Scan(
       const std::string_view begin, const std::string_view end,
       std::function<bool(std::string_view, DataItem&)> operation);
-  bool Insert(const std::string_view key);
-
-  bool Delete(const std::string_view key);
 
   void WaitForIndexIsLinearizable();
 

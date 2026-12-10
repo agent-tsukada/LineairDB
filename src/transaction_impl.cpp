@@ -33,18 +33,15 @@
 namespace LineairDB {
 
 namespace {
-thread_local void* current_transaction_context = nullptr;
+std::atomic<TransactionIdentifier> next_transaction_identifier{1};
 }
-
-void* GetCurrentTransactionContext() { return current_transaction_context; }
 
 Transaction::Impl::Impl(Database::Impl* db_pimpl) noexcept
     : current_status_(TxStatus::Running),
+      id_(next_transaction_identifier.fetch_add(1, std::memory_order_relaxed)),
       db_pimpl_(db_pimpl),
       config_ref_(db_pimpl_->GetConfig()),
       current_table_(nullptr) {
-  current_transaction_context = this;
-
   TransactionReferences&& tx = {read_set_, write_set_,
                                 db_pimpl_->epoch_framework_, current_status_,
                                 db_pimpl_->checkpoint_manager_};
@@ -76,7 +73,7 @@ Transaction::Impl::Impl(Database::Impl* db_pimpl) noexcept
   }
 }
 
-Transaction::Impl::~Impl() noexcept { current_transaction_context = nullptr; }
+Transaction::Impl::~Impl() noexcept = default;
 
 TxStatus Transaction::Impl::GetCurrentStatus() { return current_status_; }
 
@@ -137,17 +134,37 @@ void Transaction::Impl::Write(const std::string_view key,
     if (snapshot.key != key ||
         snapshot.table_name != current_table_->GetTableName())
       continue;
+    if (!RegisterInsertion(key, snapshot.index_cache, value, size)) return;
     snapshot.data_item_copy.Reset(value, size);
     if (is_rmf) snapshot.is_read_modify_write = true;
     return;
   }
 
   auto* index_leaf = current_table_->GetPrimaryIndex().GetOrInsert(key);
+  if (!RegisterInsertion(key, index_leaf, value, size)) return;
 
   concurrency_control_->Write(key, value, size, index_leaf);
+  if (IsAborted()) return;
   Snapshot sp(key, value, size, index_leaf, current_table_->GetTableName());
   if (is_rmf) sp.is_read_modify_write = true;
   write_set_.emplace_back(std::move(sp));
+}
+
+// A value written to a key makes the key present; the first time, its
+// insertion into the range index is registered and checked against other
+// transactions' scans. A conflict aborts this transaction. Writing no value
+// (a deletion) registers nothing: a scan reads every key it lists, and the
+// read's validation sees the deletion.
+bool Transaction::Impl::RegisterInsertion(const std::string_view key,
+                                          DataItem* item,
+                                          const std::byte value[],
+                                          const size_t size) {
+  if (value == nullptr || size == 0) return true;
+  if (current_table_->GetPrimaryIndex().RegisterInsertion(key, item, id_)) {
+    return true;
+  }
+  Abort();
+  return false;
 }
 
 void Transaction::Impl::Insert(const std::string_view key,
@@ -155,13 +172,16 @@ void Transaction::Impl::Insert(const std::string_view key,
   if (IsAborted()) return;
   EnsureCurrentTable();
 
-  auto inserted = current_table_->GetPrimaryIndex().Insert(key);
-  if (!inserted) {
+  // Insert fails if the key exists as this transaction sees it: its own
+  // writes and deletions first, then the database by a read, which enters
+  // the read set and is validated at commit (as in Update()).
+  const auto existing = Read(key);
+  if (IsAborted()) return;
+  if (existing.first != nullptr) {
     Abort();
     return;
   }
 
-  // After successful insertion to index, delegate to Write
   Write(key, value, size);
 }
 
@@ -211,19 +231,10 @@ void Transaction::Impl::Delete(const std::string_view key) {
   if (IsAborted()) return;
   EnsureCurrentTable();
 
-  // Delete() consists of two deletions: removal from the index (physical)
-  //   and initialization of the data item (logical).
-  // The reason for this design is that we consider Delete() as
-  //   a combination of two writes: a write to the index and a write to the data
-  //   item.
-
-  // 1. removal from the index
-  bool deleted = current_table_->GetPrimaryIndex().Delete(key);
-  if (!deleted) {
-    Abort();
-    return;
-  }
-  // 2. initialization of the data item
+  // Delete() writes "absent" to the data item of an existing key. The range
+  // index keeps the key: it lists every key that has been present, and a
+  // scan reads each listed key, skipping absent ones (see
+  // PrecisionLockingIndex).
   this->Update(key, nullptr, 0);
 }
 
@@ -242,10 +253,12 @@ const std::optional<size_t> Transaction::Impl::Scan(
   // Step 1: Collect keys from index
   std::set<std::string> index_keys;
   auto index_result = current_table_->GetPrimaryIndex().Scan(
-      begin, end, [&](std::string_view key) {
+      begin, end,
+      [&](std::string_view key) {
         index_keys.insert(std::string(key));
         return false;  // Continue to collect all keys
-      });
+      },
+      id_);
 
   if (!index_result.has_value()) {
     Abort();

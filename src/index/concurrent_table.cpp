@@ -51,17 +51,13 @@ DataItem* ConcurrentTable::Get(const std::string_view key) {
 }
 
 DataItem* ConcurrentTable::GetOrInsert(const std::string_view key) {
-  auto* item = index_->Get(key);
-  if (item == nullptr) {
-    index_->ForcePutBlankEntry(key);
-    item = index_->Get(key);
-    assert(item != nullptr);
-  }
-  return item;
+  return index_->GetOrPutBlank(key);
 }
 
-bool ConcurrentTable::Insert(const std::string_view key) {
-  return index_->Insert(key);
+bool ConcurrentTable::RegisterInsertion(const std::string_view key,
+                                        DataItem* item,
+                                        const TransactionIdentifier owner) {
+  return index_->RegisterInsertion(key, item, owner);
 }
 
 // return false if a corresponding entry already exists
@@ -76,18 +72,15 @@ void ConcurrentTable::ForEach(
 
 std::optional<size_t> ConcurrentTable::Scan(
     const std::string_view begin, const std::optional<std::string_view> end,
-    std::function<bool(std::string_view)> operation) {
-  return index_->Scan(begin, end, operation);
+    std::function<bool(std::string_view)> operation,
+    const TransactionIdentifier owner) {
+  return index_->Scan(begin, end, operation, owner);
 };
 
 std::optional<size_t> ConcurrentTable::Scan(
     const std::string_view begin, const std::string_view end,
     std::function<bool(std::string_view, DataItem&)> operation) {
   return index_->Scan(begin, end, operation);
-};
-
-bool ConcurrentTable::Delete(const std::string_view key) {
-  return index_->Delete(key);
 };
 
 void ConcurrentTable::WaitForIndexIsLinearizable() {

@@ -73,12 +73,27 @@ class EpochFramework {
     my_epoch->store(epoch, std::memory_order_release);
   }
 
+  /**
+   * Makes this thread online at the global epoch. On return, the global
+   * epoch is at most one above this thread's epoch, and stays so while the
+   * thread is online: the epoch writer advances from g only when no online
+   * thread has an epoch below g. Storing the epoch read is not enough by
+   * itself: the writer may advance between the read and the store, even more
+   * than once, and the thread would then be online at an epoch the global
+   * epoch has left behind. So the global epoch is read again after the store
+   * (both sequentially consistent, as is the writer's scan) and the store
+   * repeated until the two agree.
+   */
   EpochNumber MakeMeOnline() {
     auto* my_epoch = tls_.Get<EpochNumber>([]() { return THREAD_OFFLINE; });
     assert(my_epoch->load(std::memory_order_relaxed) == THREAD_OFFLINE);
-    EpochNumber val = GetGlobalEpoch();
-    my_epoch->store(val, std::memory_order_release);
-    return val;
+    EpochNumber val = global_epoch_.load(std::memory_order_seq_cst);
+    for (;;) {
+      my_epoch->store(val, std::memory_order_seq_cst);
+      const EpochNumber now = global_epoch_.load(std::memory_order_seq_cst);
+      if (now == val) return val;
+      val = now;
+    }
   }
 
   void MakeMeOffline() {
@@ -119,7 +134,7 @@ class EpochFramework {
   uint32_t GetSmallestEpoch() {
     uint32_t min_epoch = THREAD_OFFLINE;
     tls_.ForEach([&](const std::atomic<EpochNumber>* local_epoch) {
-      const EpochNumber e = local_epoch->load(std::memory_order_acquire);
+      const EpochNumber e = local_epoch->load(std::memory_order_seq_cst);
       if (0 < e && e < min_epoch) {
         min_epoch = e;
       }

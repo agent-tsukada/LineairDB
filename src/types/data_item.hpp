@@ -40,6 +40,10 @@ struct DataItem {
   std::atomic<NWRPivotObject> pivot_object;         // for NWR
   Lock::ReadersWritersLockBO readers_writers_lock;  // for 2PL
   std::atomic<EpochNumber> dirty_epoch{0};
+  // Set once the key's insertion into the range index has been registered
+  // (see HashTableWithPrecisionLockingIndex::RegisterInsertion). A property
+  // of the item in the index, not copied with its value.
+  std::atomic<bool> range_indexed{false};
 
   // CPR per-item stable copy (see CPRManager::ProtectStableCopy).
   // stable_version == 0 means none held; otherwise it names the checkpoint

@@ -279,3 +279,58 @@ TEST(InsertUpdateWriteTest, InsertThenUpdateSameTransaction) {
   db.Fence();
   ASSERT_TRUE(verified.load());
 }
+
+/**
+ * Insert sees the transaction's own earlier writes: it fails on a key the
+ * transaction has written, and succeeds on a key the transaction has deleted.
+ */
+TEST(InsertUpdateWriteTest, InsertAgainstOwnEarlierWrites) {
+  LineairDB::Config config;
+  config.enable_recovery = false;
+  config.durability = LineairDB::Config::DurabilityStrategy::None;
+  LineairDB::Database db(config);
+
+  // (Assertions after EndTransaction(): a transaction left open would keep
+  // the database from closing.)
+  // Write then Insert of the same key in one transaction: the key exists.
+  {
+    auto& tx = db.BeginTransaction();
+    tx.Write<int>("written", 1);
+    tx.Insert<int>("written", 2);
+    const bool aborted = tx.IsAborted();
+    db.EndTransaction(tx, [](auto) {});
+    ASSERT_TRUE(aborted);
+  }
+  // Insert then Insert of the same key: the second fails.
+  {
+    auto& tx = db.BeginTransaction();
+    tx.Insert<int>("inserted", 1);
+    tx.Insert<int>("inserted", 2);
+    const bool aborted = tx.IsAborted();
+    db.EndTransaction(tx, [](auto) {});
+    ASSERT_TRUE(aborted);
+  }
+  db.Fence();
+
+  // An existing key deleted, then inserted, in one transaction: succeeds.
+  {
+    auto& tx = db.BeginTransaction();
+    tx.Write<int>("deleted", 1);
+    ASSERT_TRUE(db.EndTransaction(tx, [](auto) {}));
+  }
+  db.Fence();
+  {
+    auto& tx = db.BeginTransaction();
+    tx.Delete("deleted");
+    tx.Insert<int>("deleted", 2);
+    ASSERT_TRUE(db.EndTransaction(tx, [](auto) {}));
+  }
+  db.Fence();
+  {
+    auto& tx = db.BeginTransaction();
+    auto value = tx.Read<int>("deleted");
+    ASSERT_TRUE(value.has_value());
+    ASSERT_EQ(value.value(), 2);
+    db.EndTransaction(tx, [](auto) {});
+  }
+}

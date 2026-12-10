@@ -23,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string_view>
 
@@ -36,17 +37,31 @@ namespace Index {
  * @brief
  * Range-index with phantom avoidance via precision locking [1].
  * We named it PrecisionLockingIndex.
- * It consists of a sorted index, a insert/delete key set (L_u), and a predicate
+ * It consists of a sorted set of keys, an insertion set (L_u), and a predicate
  * set (L_p).
  * @note
- * The special thread updates the index periodically (per epoch). It
- * means that other worker threads fetch the (maybe stale) index. To prevent
- * anomalies caused by the stale index (i.e., to prevent phantoms), we use L_u
- * and L_p. All update operations (such as Insert/Delete) and scan operations
- * are grouped as L_u and L_p for each epoch, respectively. Updates in L_u will
- * be applied as a batch by the special thread. If a transaction detects that
- * the addition of an element to L_u satisfies with some predicate in L_p, or
- * vice versa, we will fail the transaction because a phantom may exist.
+ * The sorted set holds every key that has ever been made present, deleted or
+ * not: it is a superset of the present keys. Whether a listed key is present
+ * is decided by reading its data item through the concurrency control, whose
+ * validation covers a concurrent deletion like any other write. Keys only
+ * ever enter the set, so the order in which their insertions are applied does
+ * not matter, and an aborted transaction's insertion leaves at most a key
+ * whose item is absent.
+ *
+ * The special thread updates the sorted set periodically (per epoch). It
+ * means that other worker threads fetch the (maybe stale) set. To prevent
+ * phantoms caused by the stale set, we use L_u and L_p. Insertions (the first
+ * write of a value to a key not yet registered) and scans are grouped as L_u
+ * and L_p for each epoch, respectively. Insertions in L_u will be applied as a
+ * batch by the special thread. If a transaction detects that an insertion it
+ * makes into L_u satisfies some predicate in L_p of another transaction, or
+ * that its scan's predicate covers an insertion in L_u of another
+ * transaction, it fails because a phantom may exist.
+ *
+ * Transactions are told apart by an identifier that is never reused (0 means
+ * no transaction): an address could be reused by the next transaction on the
+ * same thread, which would then take the previous one's insertions for its
+ * own.
  *
  * @ref [1] https://dl.acm.org/doi/pdf/10.1145/582318.582340
  *
@@ -57,48 +72,42 @@ class PrecisionLockingIndex {
   ~PrecisionLockingIndex();
   std::optional<size_t> Scan(const std::string_view begin,
                              const std::optional<std::string_view> end,
-                             std::function<bool(std::string_view)> operation);
-  bool Insert(const std::string_view key);
-  void ForceInsert(const std::string_view key);
-  bool Delete(const std::string_view key);
-  bool Contains(const std::string_view key);
+                             std::function<bool(std::string_view)> operation,
+                             const TransactionIdentifier owner = 0);
+  bool Insert(const std::string_view key,
+              const TransactionIdentifier owner = 0);
   void WaitForIndexIsLinearizable();
 
  private:
-  bool IsInPredicateSet(const std::string_view);
-  bool IsOverlapWithInsertOrDelete(const std::string_view,
-                                   const std::optional<std::string_view>);
+  bool IsInPredicateSet(const std::string_view, const TransactionIdentifier);
+  bool IsOverlapWithInsertion(const std::string_view,
+                              const std::optional<std::string_view>,
+                              const TransactionIdentifier);
 
   struct Predicate {
     std::string begin;
     std::optional<std::string> end;
-    void* tx_context;
-    Predicate(std::string_view b, std::optional<std::string_view> e)
-        : begin(b), end(e), tx_context(nullptr) {}
+    TransactionIdentifier owner;
+    Predicate(std::string_view b, std::optional<std::string_view> e,
+              TransactionIdentifier o)
+        : begin(b), end(e), owner(o) {}
   };
-
-  struct InsertOrDeleteEvent {
+  struct InsertionEvent {
     std::string key;
-    bool is_delete_event;
-    void* tx_context;
-    InsertOrDeleteEvent(std::string_view k, bool i)
-        : key(k), is_delete_event(i), tx_context(nullptr) {}
+    TransactionIdentifier owner;
+    InsertionEvent(std::string_view k, TransactionIdentifier o)
+        : key(k), owner(o) {}
   };
-
-  struct IndexItem {
-    bool is_deleted;
-  };
-
   using PredicateList = std::map<EpochNumber, std::vector<Predicate>>;
-  using InsertOrDeleteKeySet =
-      std::map<EpochNumber, std::vector<InsertOrDeleteEvent>>;
-  using ROWEXRangeIndexContainer = std::map<std::string, IndexItem>;
+  using InsertionSet = std::map<EpochNumber, std::vector<InsertionEvent>>;
+  using ROWEXRangeIndexContainer = std::set<std::string>;
 
   PredicateList predicate_list_;
   std::shared_mutex plock_;
-  InsertOrDeleteKeySet insert_or_delete_key_set_;
+  InsertionSet insertion_set_;
   std::shared_mutex ulock_;
   ROWEXRangeIndexContainer container_;
+
   EpochFramework& epoch_manager_ref_;
   std::atomic<bool> manager_stop_flag_;
   std::atomic<EpochNumber> last_processed_epoch_{0};

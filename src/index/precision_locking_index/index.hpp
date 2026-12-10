@@ -34,53 +34,49 @@ template <typename T>
 class HashTableWithPrecisionLockingIndex {
  public:
   /**
-   * @brief Entry state matrix:
-   *
-   * | State          | Range | Point | Insert | Delete | Read | Write | Scan  |
-   * |----------------|-------|-------|--------|--------|------|-------|-------|
-   * | EXISTS         | Yes   | Yes   | Fail   | OK     | OK   | OK    | Hit   |
-   * | NOT_EXISTS     | No    | No    | OK     | Fail   | Fail | OK    | Miss  |
-   * | DELETED        | No    | Yes   | OK     | Fail   | Fail | OK    | Miss  |
-   * | INCONSISTENT   | Yes   | No    | N/A    | N/A    | N/A  | N/A   | N/A   |
-   *
-   * - EXISTS: Normal state where entry exists in both indexes
-   * - NOT_EXISTS: Entry doesn't exist in either index
-   * - DELETED: Logically deleted (removed from range but physical entry remains
-   * in point)
-   * - INCONSISTENT: Should never occur (assertion failure if detected)
+   * @brief
+   * The point index maps every key ever touched to its item; entries are
+   * never removed, and an absent key has an uninitialized item. The range
+   * index lists every key that has ever been made present (a superset of the
+   * present keys; see PrecisionLockingIndex). A key enters the range index
+   * when a value is first written to it: RegisterInsertion() registers the
+   * insertion, checked against the scans' predicates, and marks the item so
+   * that later writes skip the registration.
    */
-  enum class EntryState {
-    EXISTS,       // Range: Yes, Point: Yes
-    NOT_EXISTS,   // Range: No,  Point: No
-    DELETED,      // Range: No,  Point: Yes (logically deleted)
-    INCONSISTENT  // Range: Yes, Point: No
-  };
-
   HashTableWithPrecisionLockingIndex(Config c, EpochFramework& e)
       : point_index_(c.rehash_threshold), range_index_(e) {}
 
   T* Get(const std::string_view key) { return point_index_.Get(key); }
 
   /**
-   * @brief Get the current state of an entry
-   * @param key The key to check
-   * @return EntryState The current state of the entry
+   * @brief Returns the item of key, creating a blank (absent) one if there is
+   * none. The range index is not touched: a key with a blank item is not
+   * present.
    */
-  EntryState GetEntryState(const std::string_view key) {
-    T* point_entry = point_index_.Get(key);
-    bool in_point = (point_entry != nullptr);
-    bool in_range = range_index_.Contains(key);
-    bool deleted = (in_point && point_entry->IsInitialized() == false);
+  T* GetOrPutBlank(const std::string_view key) {
+    auto* item = point_index_.Get(key);
+    if (item != nullptr) return item;
+    auto* new_entry = new T();
+    if (!point_index_.Put(key, new_entry)) delete new_entry;  // already there
+    item = point_index_.Get(key);
+    assert(item != nullptr);
+    return item;
+  }
 
-    if (in_range && in_point && !deleted) {
-      return EntryState::EXISTS;
-    } else if (!in_range && !in_point) {
-      return EntryState::NOT_EXISTS;
-    } else if (deleted) {
-      return EntryState::DELETED;
-    } else {
-      return EntryState::INCONSISTENT;
-    }
+  /**
+   * @brief Registers that key, whose item is item, may become present, unless
+   * this has been done already. Returns false if a scan of another
+   * transaction covers the key: the caller must abort, or a phantom may
+   * arise.
+   * @note The mark is set only after the registration has succeeded, so a
+   * marked item's key is in the range index or has a pending insertion.
+   */
+  bool RegisterInsertion(const std::string_view key, T* item,
+                         const TransactionIdentifier owner) {
+    if (item->range_indexed.load(std::memory_order_acquire)) return true;
+    if (!range_index_.Insert(key, owner)) return false;
+    item->range_indexed.store(true, std::memory_order_release);
+    return true;
   }
 
   /**
@@ -93,70 +89,27 @@ class HashTableWithPrecisionLockingIndex {
     auto* value = new T(rhs);
     bool p_success = point_index_.Put(key, value);
     if (!p_success) delete value;
+    auto* item = point_index_.Get(key);
+    assert(item != nullptr);
+    item->range_indexed.store(true, std::memory_order_release);
     return true;
   }
 
-  void ForcePutBlankEntry(const std::string_view key) {
-    auto* new_entry = new T();
-    if (!point_index_.Put(key, new_entry))
-      delete new_entry;  // already inserted
-    range_index_.ForceInsert(key);
-  }
-
   /**
-   * @brief Insert a new entry
-   * @param key The key to insert
-   * @return true if insert succeeds, false otherwise
-   *
-   * Behavior based on entry state:
-   * - EXISTS: Fails (entry already exists)
-   * - NOT_EXISTS: Succeeds (inserts into both indexes)
-   * - DELETED: Succeeds (only adds to range index, point entry already exists)
-   * - INCONSISTENT: Should never occur (assertion failure)
+   * @brief Scan without values; that is, an interface to collect only keys from
+   * range index.
+   * @return std::optional<size_t> returns std::nullopt if a phantom anomaly has
+   * detected.
    */
-  bool Insert(const std::string_view key) {
-    EntryState state = GetEntryState(key);
-
-    switch (state) {
-      case EntryState::EXISTS:
-        // Entry already exists in both indexes - Insert fails
-        return false;
-
-      case EntryState::NOT_EXISTS: {
-        // Put blank entry, then insert into range index
-        auto* new_entry = new T();
-        bool inserted_point = point_index_.Put(key, new_entry);
-        if (!inserted_point) {
-          delete new_entry;
-          return false;
-        }
-
-        return range_index_.Insert(key);
-      }
-
-      case EntryState::DELETED:
-        // Logically deleted - Only need to add back to range index
-        return range_index_.Insert(key);
-
-      case EntryState::INCONSISTENT:
-        assert(false && "Inconsistent entry state detected.");
-        break;
-    }
-
-    return false;  // Unreachable
+  std::optional<size_t> Scan(const std::string_view begin,
+                             const std::optional<std::string_view> end,
+                             std::function<bool(std::string_view)> operation,
+                             const TransactionIdentifier owner = 0) {
+    return range_index_.Scan(begin, end, operation, owner);
   };
 
   /**
    * @brief Scan with key and values
-   *
-   * @param begin Starting point of the range. Matching entry is included.
-   * @param end Ending point of the range. Matching entry isn't included. If
-   * this parameter is not given (std::nullopt_t is given), this function
-   * continues scanning to the end of index.
-   * @param operation This callback function will be invoked for every entry
-   * matching the range, The key/value pair will be given as an argument.
-   * @return std::optional<size_t> returns std::nullopt if a phantom anomaly has
-   * detected.
    */
   std::optional<size_t> Scan(
       const std::string_view begin, const std::optional<std::string_view> end,
@@ -167,21 +120,9 @@ class HashTableWithPrecisionLockingIndex {
     });
   };
 
-  /**
-   * @brief Scan without values; that is, an interface to collect only keys from
-   * range index.
-   */
-  std::optional<size_t> Scan(const std::string_view begin,
-                             const std::optional<std::string_view> end,
-                             std::function<bool(std::string_view)> operation) {
-    return range_index_.Scan(begin, end, operation);
-  };
-
   void ForEach(std::function<bool(std::string_view, T&)> f) {
     point_index_.ForEach(f);
   };
-
-  bool Delete(const std::string_view key) { return range_index_.Delete(key); };
 
   void WaitForIndexIsLinearizable() {
     range_index_.WaitForIndexIsLinearizable();

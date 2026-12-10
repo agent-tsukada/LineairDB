@@ -86,10 +86,15 @@ class Transaction::Impl {
 
  private:
   void EnsureCurrentTable();
+  bool RegisterInsertion(const std::string_view key, DataItem* item,
+                         const std::byte value[], const size_t size);
   bool IsAborted() { return current_status_ == TxStatus::Aborted; };
 
  private:
   TxStatus current_status_;
+  // Never reused (see PrecisionLockingIndex): tells this transaction's own
+  // scans and insertions from others'.
+  const TransactionIdentifier id_;
   Database::Impl* db_pimpl_;
   const Config& config_ref_;
   std::unique_ptr<ConcurrencyControlBase> concurrency_control_;
@@ -98,8 +103,6 @@ class Transaction::Impl {
   WriteSetType write_set_;
   Table* current_table_;
 };
-
-void* GetCurrentTransactionContext();
 
 }  // namespace LineairDB
 #endif /* LINEAIRDB_TRANSACTION_IMPL_H */

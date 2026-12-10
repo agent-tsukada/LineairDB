@@ -21,7 +21,6 @@
 #include <functional>
 #include <string_view>
 
-#include "transaction_impl.h"
 #include "types/data_item.hpp"
 #include "types/definitions.h"
 
@@ -51,26 +50,15 @@ PrecisionLockingIndex::PrecisionLockingIndex(LineairDB::EpochFramework& e)
               }
             }
             {
-              // Clear insert_or_delete_keys
-              auto it = insert_or_delete_key_set_.begin();
-              if (it != insert_or_delete_key_set_.end() &&
-                  it->first <= stable_epoch) {
-                const auto beg = it;
-                while (it != insert_or_delete_key_set_.end() &&
-                       it->first <= stable_epoch) {
-                  it++;
+              // Apply the insertions of stable epochs to the sorted set, then
+              // clear them. Whether the inserting transaction committed does
+              // not matter: the set is a superset of the present keys.
+              auto it = insertion_set_.begin();
+              while (it != insertion_set_.end() && it->first <= stable_epoch) {
+                for (const auto& event : it->second) {
+                  container_.insert(event.key);
                 }
-                const auto end = it;
-
-                // Before deleting the set of insert_or_delete_keys, we update
-                // the index container to apply such outdated (already
-                // committed) insertions and deletions.
-                for (auto curr = beg; curr != end; curr++) {
-                  for (const auto& event : curr->second) {
-                    container_[event.key].is_deleted = event.is_delete_event;
-                  }
-                }
-                insert_or_delete_key_set_.erase(beg, end);
+                it = insertion_set_.erase(it);
               }
               last_processed_epoch_.store(stable_epoch,
                                           std::memory_order_release);
@@ -86,7 +74,8 @@ PrecisionLockingIndex::~PrecisionLockingIndex() {
 
 std::optional<size_t> PrecisionLockingIndex::Scan(
     const std::string_view b, const std::optional<std::string_view> e,
-    std::function<bool(std::string_view)> operation) {
+    std::function<bool(std::string_view)> operation,
+    const TransactionIdentifier owner) {
   size_t hit = 0;
   const auto begin = std::string(b);
   auto end = begin;
@@ -97,7 +86,7 @@ std::optional<size_t> PrecisionLockingIndex::Scan(
 
   std::lock_guard<decltype(plock_)> p_guard(plock_);
   std::shared_lock<decltype(ulock_)> u_guard(ulock_);
-  if (IsOverlapWithInsertOrDelete(b, e)) {
+  if (IsOverlapWithInsertion(b, e, owner)) {
     return std::nullopt;
   }
 
@@ -108,73 +97,40 @@ std::optional<size_t> PrecisionLockingIndex::Scan(
       it_end = container_.upper_bound(end);
     }
     for (; it != it_end; it++) {
-      if (it->second.is_deleted) continue;
       hit++;
-      auto cancel = operation(it->first);
+      auto cancel = operation(*it);
       if (cancel) break;
     }
   }
 
   const auto epoch = epoch_manager_ref_.GetMyThreadLocalEpoch();
-
-  predicate_list_[epoch].emplace_back(b, e);
-  predicate_list_[epoch].back().tx_context = GetCurrentTransactionContext();
+  predicate_list_[epoch].emplace_back(b, e, owner);
 
   return hit;
 };
 
-bool PrecisionLockingIndex::Insert(const std::string_view key) {
+bool PrecisionLockingIndex::Insert(const std::string_view key,
+                                   const TransactionIdentifier owner) {
+  // plock_ is held (shared) until the insertion is registered, so that the
+  // check and the registration are one step for any scan.
   std::shared_lock<decltype(plock_)> p_guard(plock_);
-  if (IsInPredicateSet(key)) {
+  if (IsInPredicateSet(key, owner)) {
     return false;
   }
 
   const auto epoch = epoch_manager_ref_.GetMyThreadLocalEpoch();
   std::lock_guard<decltype(ulock_)> u_guard(ulock_);
-  insert_or_delete_key_set_[epoch].emplace_back(key, false);
-  insert_or_delete_key_set_[epoch].back().tx_context =
-      GetCurrentTransactionContext();
+  insertion_set_[epoch].emplace_back(key, owner);
 
   return true;
 };
 
-void PrecisionLockingIndex::ForceInsert(const std::string_view key) {
-  const auto epoch = epoch_manager_ref_.GetMyThreadLocalEpoch();
-  std::lock_guard<decltype(ulock_)> u_guard(ulock_);
-  insert_or_delete_key_set_[epoch].emplace_back(key, false);
-  insert_or_delete_key_set_[epoch].back().tx_context =
-      GetCurrentTransactionContext();
-}
-
-bool PrecisionLockingIndex::Delete(const std::string_view key) {
-  std::shared_lock<decltype(plock_)> p_guard(plock_);
-  if (IsInPredicateSet(key)) {
-    return false;
-  }
-  const auto epoch = epoch_manager_ref_.GetMyThreadLocalEpoch();
-  std::lock_guard<decltype(ulock_)> u_guard(ulock_);
-  insert_or_delete_key_set_[epoch].emplace_back(key, true);
-  insert_or_delete_key_set_[epoch].back().tx_context =
-      GetCurrentTransactionContext();
-
-  return true;
-};
-
-bool PrecisionLockingIndex::Contains(const std::string_view key) {
-  std::shared_lock<decltype(ulock_)> u_guard(ulock_);
-  auto it = container_.find(std::string(key));
-  if (it == container_.end()) return false;
-  return !it->second.is_deleted;
-}
-
-bool PrecisionLockingIndex::IsInPredicateSet(const std::string_view key) {
-  void* current_tx = GetCurrentTransactionContext();
+bool PrecisionLockingIndex::IsInPredicateSet(
+    const std::string_view key, const TransactionIdentifier owner) {
   for (auto it = predicate_list_.begin(); it != predicate_list_.end(); it++) {
     for (const auto& predicate : it->second) {
       // Skip predicates from the same transaction (self-conflict)
-      if (current_tx != nullptr && predicate.tx_context == current_tx) {
-        continue;
-      }
+      if (owner != 0 && predicate.owner == owner) continue;
       const bool is_after_begin = predicate.begin <= key;
       const bool is_before_end =
           predicate.end.has_value() ? key <= predicate.end.value() : true;
@@ -184,16 +140,13 @@ bool PrecisionLockingIndex::IsInPredicateSet(const std::string_view key) {
   return false;
 }
 
-bool PrecisionLockingIndex::IsOverlapWithInsertOrDelete(
-    const std::string_view begin, const std::optional<std::string_view> end) {
-  void* current_tx = GetCurrentTransactionContext();
-  for (auto it = insert_or_delete_key_set_.begin();
-       it != insert_or_delete_key_set_.end(); it++) {
+bool PrecisionLockingIndex::IsOverlapWithInsertion(
+    const std::string_view begin, const std::optional<std::string_view> end,
+    const TransactionIdentifier owner) {
+  for (auto it = insertion_set_.begin(); it != insertion_set_.end(); it++) {
     for (const auto& event : it->second) {
-      // Skip events from the same transaction (self-conflict)
-      if (current_tx != nullptr && event.tx_context == current_tx) {
-        continue;
-      }
+      // Skip insertions from the same transaction (self-conflict)
+      if (owner != 0 && event.owner == owner) continue;
       const bool is_after_begin = begin <= event.key;
       const bool is_before_end =
           end.has_value() ? event.key <= end.value() : true;

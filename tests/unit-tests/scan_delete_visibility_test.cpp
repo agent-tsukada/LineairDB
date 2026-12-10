@@ -115,3 +115,70 @@ TEST_F(ScanDeleteVisibilityTest, ScanShouldExcludeReadYourWriteDeletedKeys) {
     ASSERT_TRUE(committed);
   }
 }
+
+TEST_F(ScanDeleteVisibilityTest, AbortedDeleteKeepsTheKeyInScans) {
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("alice", 1);
+    tx.Write<int>("bob", 2);
+    tx.Write<int>("carol", 3);
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->Fence();
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Delete("bob");
+    tx.Abort();
+    db_->EndTransaction(tx, [](auto) {});
+  }
+  db_->Fence();
+  db_->Fence();
+
+  std::vector<std::string> scanned_keys;
+  auto& tx = db_->BeginTransaction();
+  auto count = tx.Scan<int>("alice", "carol", [&](auto key, auto) {
+    scanned_keys.push_back(std::string(key));
+    return false;
+  });
+  ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  ASSERT_TRUE(count.has_value());
+  std::vector<std::string> expected = {"alice", "bob", "carol"};
+  ASSERT_EQ(scanned_keys, expected);
+}
+
+TEST_F(ScanDeleteVisibilityTest, KeyWrittenAgainAfterDeletionIsScanned) {
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("alice", 1);
+    tx.Write<int>("bob", 2);
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->Fence();
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Delete("bob");
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->Fence();
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("bob", 22);
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->Fence();
+  db_->Fence();
+
+  std::vector<std::string> scanned_keys;
+  auto& tx = db_->BeginTransaction();
+  auto count = tx.Scan<int>("alice", "bob", [&](auto key, auto value) {
+    scanned_keys.push_back(std::string(key));
+    if (key == "bob") {
+      EXPECT_EQ(value, 22);
+    }
+    return false;
+  });
+  ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  ASSERT_TRUE(count.has_value());
+  std::vector<std::string> expected = {"alice", "bob"};
+  ASSERT_EQ(scanned_keys, expected);
+}
