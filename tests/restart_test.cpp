@@ -171,6 +171,36 @@ TEST_P(RestartTest, RecoveredStateIsKeptByTheNextRecovery) {
       << ((seen_again & 2) ? "present" : "absent");
 }
 
+TEST_P(RestartTest, AcknowledgedCommitSurvivesUnderCheckpointAndWAL) {
+  // The default durability. A commit acknowledged (its callback reports
+  // Committed) between two checkpoint rounds must survive a crash.
+  config_.durability = LineairDB::Config::DurabilityStrategy::CheckpointAndWAL;
+  config_.checkpoint_period = 60 * 1000;  // no round after the first
+  const int acknowledged = InChild([&]() {
+    auto* db = new LineairDB::Database(config_);
+    // The first round starts as soon as there is a write; get it behind.
+    WriteOnCaller(*db, "warmup", 1);
+    db->WaitForCheckpoint();
+    std::atomic<int> status{-1};
+    db->ExecuteTransaction(
+        [](LineairDB::Transaction& tx) { tx.Write<int>("k", 42); },
+        [&](LineairDB::TxStatus s) { status = static_cast<int>(s); });
+    for (int i = 0; i < 2000 && status.load() < 0; i++) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    _exit(status.load() == static_cast<int>(LineairDB::TxStatus::Committed)
+              ? 1
+              : 0);  // crash
+    return 0;
+  });
+  ASSERT_EQ(1, acknowledged) << "the commit was not acknowledged within 2 s";
+  ASSERT_EQ(0, InChild([&]() {
+              auto* db = new LineairDB::Database(config_);
+              _exit(ReadOnCaller(*db, "k") == std::optional<int>(42) ? 0 : 1);
+              return 0;
+            }));
+}
+
 TEST_P(RestartTest, RecoveryRestoresTheValueCommittedLast) {
   // A begins and stays open across epochs; B writes x and commits; then A
   // writes x and commits. Whatever the protocol made of it, the value after

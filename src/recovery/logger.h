@@ -42,6 +42,7 @@ class Logger {
 
   // Methods that pass (delegate) to LoggerBase
   void RememberMe(const EpochNumber);
+  void HoldIfUnregistered(const EpochNumber global_epoch);
   void Enqueue(const WriteSetType& ws_ref_, EpochNumber epoch,
                bool entrusting = false);
   void FlushLogs(const EpochNumber stable_epoch);
@@ -51,7 +52,11 @@ class Logger {
   EpochNumber GetDurableEpoch();
   void SetDurableEpoch(const EpochNumber);
   EpochNumber GetDurableEpochFromLog();
-  WriteSetType GetRecoverySetFromLogs(const EpochNumber durable_epoch);
+  // Replays the records of epochs at most durable_epoch on top of base (the
+  // state a checkpoint holds, or nothing): for each key, the largest version
+  // wins.
+  WriteSetType GetRecoverySetFromLogs(const EpochNumber durable_epoch,
+                                      WriteSetType base = WriteSetType());
   void ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set);
 
   struct LogRecord {

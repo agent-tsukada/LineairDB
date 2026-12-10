@@ -34,6 +34,7 @@
 #include <iostream>
 #include <memory>
 #include <msgpack.hpp>
+#include <unordered_map>
 #include <util/logger.hpp>
 
 #include "impl/thread_local_logger.h"
@@ -73,6 +74,9 @@ Logger::~Logger() {
 }
 
 void Logger::RememberMe(const EpochNumber epoch) { logger_->RememberMe(epoch); }
+void Logger::HoldIfUnregistered(const EpochNumber global_epoch) {
+  logger_->HoldIfUnregistered(global_epoch);
+}
 void Logger::Enqueue(const WriteSetType& ws_ref, EpochNumber epoch,
                      bool entrusting) {
   logger_->Enqueue(ws_ref, epoch, entrusting);
@@ -150,12 +154,15 @@ void Logger::ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set) {
   // loses them; and (2) records of epochs above the durable epoch, which this
   // recovery rightly skipped, stay in files this run does not reopen, and a
   // later recovery replays them once the durable epoch has passed them.
+  // Absent keys are written too, as tombstones: with checkpoints, a key the
+  // checkpoint holds and a later record deleted must stay deleted at the
+  // next recovery.
   LogRecords records;
   for (const auto& snapshot : recovery_set) {
-    if (!snapshot.data_item_copy.IsInitialized()) continue;  // absent
     LogRecord record;
     const auto tid = snapshot.data_item_copy.transaction_id.load();
     record.epoch = tid.epoch;  // at most the durable epoch
+    if (record.epoch == 0) record.epoch = 1;  // records have epochs >= 1
     LogRecord::KeyValuePair kvp;
     kvp.key = snapshot.key;
     kvp.buffer = snapshot.data_item_copy.buffer.toString();
@@ -169,6 +176,23 @@ void Logger::ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set) {
   // leaves the earlier logs as they were.
   const std::string working = WorkingDir + "/recovered.working.log";
   const std::string recovered = WorkingDir + "/thread_recovered.log";
+  auto sync = [](const std::string& path, int flags) {
+    int fd = open(path.c_str(), flags);
+    if (fd < 0 || fsync(fd) != 0) {
+      SPDLOG_ERROR("Fail to sync {0}, errno: {1}", path, errno);
+      exit(EXIT_FAILURE);
+    }
+    close(fd);
+  };
+  if (records.empty()) {
+    // Nothing recovered: no file to write, and the earlier logs (holding no
+    // record of a durable epoch) are only removed.
+    for (const auto& filename : glob(WorkingDir + "/thread*")) {
+      std::filesystem::remove(filename);
+    }
+    sync(WorkingDir, O_RDONLY | O_DIRECTORY);
+    return;
+  }
   {
     std::ofstream file(working,
                        std::ios::out | std::ios::binary | std::ios::trunc);
@@ -179,14 +203,6 @@ void Logger::ReplaceLogsWithRecoverySet(const WriteSetType& recovery_set) {
       exit(EXIT_FAILURE);
     }
   }
-  auto sync = [](const std::string& path, int flags) {
-    int fd = open(path.c_str(), flags);
-    if (fd < 0 || fsync(fd) != 0) {
-      SPDLOG_ERROR("Fail to sync {0}, errno: {1}", path, errno);
-      exit(EXIT_FAILURE);
-    }
-    close(fd);
-  };
   sync(working, O_RDONLY);
   if (rename(working.c_str(), recovered.c_str()) != 0) {
     SPDLOG_ERROR("Fail to rename {0}, errno: {1}", working, errno);
@@ -216,7 +232,8 @@ static inline std::vector<std::string> glob(const std::string& pat) {
   return ret;
 }
 
-WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch) {
+WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch,
+                                            WriteSetType base) {
   SPDLOG_DEBUG("Replay the logs in epoch 0-{0}", durable_epoch);
   SPDLOG_DEBUG("Check WorkingDirectory {0}", WorkingDir);
 
@@ -228,8 +245,17 @@ WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch) {
     checkpoint_file_exists = ifs.is_open();
   }
   if (checkpoint_file_exists) logfiles.push_back(checkpoint_filename);
-  WriteSetType recovery_set;
-  recovery_set.clear();
+  WriteSetType recovery_set = std::move(base);
+
+  // A key is identified by its table and its name: keys of the same name in
+  // different tables are different keys.
+  std::unordered_map<std::string, size_t> position;
+  auto position_key = [](const std::string& table, const std::string& key) {
+    return std::to_string(table.size()) + ":" + table + key;
+  };
+  for (size_t i = 0; i < recovery_set.size(); i++) {
+    position[position_key(recovery_set[i].table_name, recovery_set[i].key)] = i;
+  }
 
   for (auto filename : logfiles) {
     std::ifstream file(filename, std::ifstream::in | std::ifstream::binary);
@@ -278,39 +304,33 @@ WriteSetType Logger::GetRecoverySetFromLogs(const EpochNumber durable_epoch) {
 
       for (auto& log_record : log_records) {
         assert(0 < log_record.epoch);
-        if (filename == checkpoint_filename ||
-            log_record.epoch <= durable_epoch) {
-          for (auto& kvp : log_record.key_value_pairs) {
-            const std::byte* kvp_value_ptr =
-                kvp.buffer.empty()
-                    ? nullptr
-                    : reinterpret_cast<const std::byte*>(kvp.buffer.data());
-            const size_t kvp_value_size = kvp.buffer.size();
-            bool not_found = true;
-            for (auto& item : recovery_set) {
-              // A key is identified by its table and its name: keys of the
-              // same name in different tables are different keys.
-              if (item.key == kvp.key && item.table_name == kvp.table_name) {
-                not_found = false;
-                if (item.data_item_copy.transaction_id.load() < kvp.tid) {
-                  item.data_item_copy.Reset(kvp_value_ptr, kvp_value_size,
-                                            kvp.tid);
-
-                  SPDLOG_DEBUG(
-                      "    update-> key {0}, version {1} in epoch {2} in table "
-                      "{3}",
-                      kvp.key, kvp.tid.tid, kvp.tid.epoch, kvp.table_name);
-                }
-              }
-            }
-            if (not_found) {
-              SPDLOG_DEBUG(
-                  "    insert-> key {0}, version {1} in epoch {2} in table {3}",
-                  kvp.key, kvp.tid.tid, kvp.tid.epoch, kvp.table_name);
-              Snapshot snapshot = {kvp.key, kvp_value_ptr,  kvp_value_size,
-                                   nullptr, kvp.table_name, kvp.tid};
-              recovery_set.emplace_back(std::move(snapshot));
-            }
+        if (filename != checkpoint_filename &&
+            log_record.epoch > durable_epoch) {
+          continue;
+        }
+        for (auto& kvp : log_record.key_value_pairs) {
+          const std::byte* kvp_value_ptr =
+              kvp.buffer.empty()
+                  ? nullptr
+                  : reinterpret_cast<const std::byte*>(kvp.buffer.data());
+          const size_t kvp_value_size = kvp.buffer.size();
+          const auto [it, inserted] = position.emplace(
+              position_key(kvp.table_name, kvp.key), recovery_set.size());
+          if (inserted) {
+            SPDLOG_DEBUG(
+                "    insert-> key {0}, version {1} in epoch {2} in table {3}",
+                kvp.key, kvp.tid.tid, kvp.tid.epoch, kvp.table_name);
+            Snapshot snapshot = {kvp.key, kvp_value_ptr,  kvp_value_size,
+                                 nullptr, kvp.table_name, kvp.tid};
+            recovery_set.emplace_back(std::move(snapshot));
+            continue;
+          }
+          auto& item = recovery_set[it->second];
+          if (item.data_item_copy.transaction_id.load() < kvp.tid) {
+            item.data_item_copy.Reset(kvp_value_ptr, kvp_value_size, kvp.tid);
+            SPDLOG_DEBUG(
+                "    update-> key {0}, version {1} in epoch {2} in table {3}",
+                kvp.key, kvp.tid.tid, kvp.tid.epoch, kvp.table_name);
           }
         }
       }

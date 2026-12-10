@@ -19,11 +19,13 @@
 #include <lineairdb/database.h>
 #include <lineairdb/tx_status.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <fstream>
 #include <functional>
 #include <msgpack.hpp>
+#include <mutex>
 #include <queue>
 #include <sstream>
 
@@ -42,6 +44,7 @@ class ThreadLocalLogger final : public LoggerBase {
  public:
   ThreadLocalLogger(const Config&);
   void RememberMe(const EpochNumber) final override;
+  void HoldIfUnregistered(const EpochNumber) final override;
   void Enqueue(const WriteSetType& ws_ref_, EpochNumber epoch,
                bool entrusting) final override;
   void FlushLogs(EpochNumber stable_epoch) final override;
@@ -53,6 +56,8 @@ class ThreadLocalLogger final : public LoggerBase {
 
  private:
   ThreadLocalStorageNode* GetMyStorage();
+  void Append(ThreadLocalStorageNode* node);
+  void AppendAndSync(ThreadLocalStorageNode* node);
 
  private:
   std::string WorkingDir;
@@ -63,17 +68,31 @@ class ThreadLocalLogger final : public LoggerBase {
 
    public:
     size_t thread_id;
-    std::atomic<EpochNumber> durable_epoch;
+    // The epoch this thread's records are durable through (a pool thread),
+    // or below which it holds the durable epoch (a handler thread in
+    // EndTransaction), or THREAD_OFFLINE; packed with a ticket that tells
+    // one hold from the next, and a mark that a handler thread's record is
+    // written but not yet synced (see ThreadLocalLogger.cpp).
+    std::atomic<uint64_t> state;
+    uint32_t ticket;  // written by the owner thread only
     EpochNumber truncated_epoch;
-    std::fstream log_file;
+    // The log, opened for appending; -1 until the first write. Opened and
+    // reopened by the owner thread, synced by it or by the epoch thread:
+    // fd_latch keeps a sync from meeting a reopen.
+    int log_fd;
+    std::mutex fd_latch;
     Logger::LogRecords log_records;
     MSGPACK_DEFINE(log_records);
 
     ThreadLocalStorageNode()
         : thread_id(ThreadIdCounter.fetch_add(1)),
-          durable_epoch(EpochFramework::THREAD_OFFLINE),
-          truncated_epoch(0) {}
-    ~ThreadLocalStorageNode() {}
+          state(static_cast<uint64_t>(EpochFramework::THREAD_OFFLINE) << 32),
+          ticket(0),
+          truncated_epoch(0),
+          log_fd(-1) {}
+    ~ThreadLocalStorageNode() {
+      if (log_fd >= 0) close(log_fd);
+    }
   };
 
  private:

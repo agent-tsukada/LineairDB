@@ -99,6 +99,9 @@ class Database::Impl {
       bool success = thread_pool_.Enqueue([&, transaction_procedure = proc,
                                            callback = clbk,
                                            precommit_clbk = prclbk]() {
+        if (checkpoint_manager_.IsWAL()) {
+          logger_.HoldIfUnregistered(epoch_framework_.GetGlobalEpoch());
+        }
         epoch_framework_.MakeMeOnline();
         Transaction tx(this);
 
@@ -171,8 +174,9 @@ class Database::Impl {
       // transaction's epoch in between: a crash would then recover others
       // that read from it without it, and its callback could report
       // Committed for a record not yet written. The epoch is at least this
-      // thread's local epoch, so one less holds it; Enqueue() (or the line
-      // after the commit) releases the hold.
+      // thread's local epoch, so one less holds it. The hold is released
+      // once the record is synced (by the epoch thread; see
+      // ThreadLocalLogger::Enqueue), or after the commit fails.
       logger_.RememberMe(epoch_framework_.GetMyThreadLocalEpoch() - 1);
     }
     bool committed = tx.Precommit();
@@ -192,8 +196,9 @@ class Database::Impl {
       tx.tx_pimpl_->PostProcessing(TxStatus::Aborted);
       clbk(TxStatus::Aborted);
     }
-    if (checkpoint_manager_.IsWAL()) {
-      // Release the hold (Enqueue() already did if a record was written).
+    if (checkpoint_manager_.IsWAL() && !committed) {
+      // Release the hold. A committed transaction's record went to
+      // Enqueue(), which releases it once the record is synced.
       logger_.RememberMe(EpochFramework::THREAD_OFFLINE);
     }
     epoch_framework_.MakeMeOffline();
@@ -341,13 +346,23 @@ class Database::Impl {
     SPDLOG_INFO("Start recovery process");
     EpochNumber highest_epoch = 1;
 
+    // With checkpoints, the latest checkpoint first; with the WAL, the
+    // records of the durable epochs on top of it. Under CheckpointAndWAL a
+    // commit is acknowledged once its log record is durable, which may be
+    // long before the next checkpoint: recovering from the checkpoint alone
+    // lost such commits. A checkpoint of version V holds the epochs below V
+    // and tags its entries {V, 0}; the logs keep the records of epoch V and
+    // later (TruncateLogs), whose versions are above {V, 0}, so the largest
+    // version per key gives the state after every transaction of an epoch up
+    // to the larger of V - 1 and the logs' durable epoch.
     WriteSetType recovery_sets;
     if (checkpoint_manager_.IsCheckpoint()) {
       const auto durable_epoch = checkpoint_manager_.RecoverDurableEpoch();
       SPDLOG_DEBUG("  Durable epoch is resumed from {0}", durable_epoch);
       highest_epoch = std::max(highest_epoch, durable_epoch);
       recovery_sets = checkpoint_manager_.GetRecoverySetFromLogs();
-    } else if (checkpoint_manager_.IsWAL()) {
+    }
+    if (checkpoint_manager_.IsWAL()) {
       const auto durable_epoch = logger_.GetDurableEpochFromLog();
       SPDLOG_DEBUG("  Durable epoch is resumed from {0}", durable_epoch);
       logger_.SetDurableEpoch(durable_epoch);
@@ -356,20 +371,22 @@ class Database::Impl {
       assert(enqueued);
       thread_pool_.WaitForQueuesToBecomeEmpty();
 
-      epoch_framework_.MakeMeOnline();
-      epoch_framework_.SetMyThreadLocalEpoch(durable_epoch);
-
       highest_epoch = std::max(highest_epoch, durable_epoch);
-      recovery_sets = logger_.GetRecoverySetFromLogs(durable_epoch);
+      recovery_sets = logger_.GetRecoverySetFromLogs(durable_epoch,
+                                                     std::move(recovery_sets));
       logger_.ReplaceLogsWithRecoverySet(recovery_sets);
     }
 
-    if (checkpoint_manager_.IsCheckpoint()) {
-      epoch_framework_.MakeMeOnline();
-      epoch_framework_.SetMyThreadLocalEpoch(highest_epoch);
-    }
+    epoch_framework_.MakeMeOnline();
+    epoch_framework_.SetMyThreadLocalEpoch(highest_epoch);
 
     for (auto& recovery_set : recovery_sets) {
+      // The global epoch resumes above every recovered version, tombstones
+      // included: a later write must get a larger version than a deletion
+      // the logs still hold.
+      highest_epoch =
+          std::max(highest_epoch,
+                   recovery_set.data_item_copy.transaction_id.load().epoch);
       // Skip deleted entries (tombstones with size=0)
       if (!recovery_set.data_item_copy.IsInitialized()) continue;
       CreateTable(recovery_set.table_name);
@@ -381,16 +398,16 @@ class Database::Impl {
         exit(EXIT_FAILURE);
       }
 
-      highest_epoch =
-          std::max(highest_epoch,
-                   recovery_set.data_item_copy.transaction_id.load().epoch);
       table.value()->GetPrimaryIndex().Put(
           recovery_set.key, std::move(recovery_set.data_item_copy));
     }
     epoch_framework_.MakeMeOffline();
 
-    SPDLOG_DEBUG("  Global epoch is resumed from {0}", highest_epoch);
-    epoch_framework_.SetGlobalEpoch(highest_epoch);
+    // One above: every transaction of this run then has an epoch, and so a
+    // version, above every recovered one (a blank item, such as a deleted
+    // key's, starts from version 0).
+    SPDLOG_DEBUG("  Global epoch is resumed from {0}", highest_epoch + 1);
+    epoch_framework_.SetGlobalEpoch(highest_epoch + 1);
     SPDLOG_INFO("Finish recovery process");
   }
 
