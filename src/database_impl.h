@@ -92,6 +92,8 @@ class Database::Impl {
 
   void ExecuteTransaction(ProcedureType proc, CallbackType clbk,
                           std::optional<CallbackType> prclbk) {
+    // Counted from submission until the job has finished (see Fence()).
+    executing_.fetch_add(1);
     for (;;) {
       bool success = thread_pool_.Enqueue([&, transaction_procedure = proc,
                                            callback = clbk,
@@ -105,6 +107,7 @@ class Database::Impl {
             precommit_clbk.value()(LineairDB::TxStatus::Aborted);
           callback(LineairDB::TxStatus::Aborted);
           epoch_framework_.MakeMeOffline();
+          executing_.fetch_sub(1);
           return;
         }
 
@@ -116,7 +119,7 @@ class Database::Impl {
             precommit_clbk.value()(TxStatus::Committed);
           }
           const auto current_epoch = epoch_framework_.GetMyThreadLocalEpoch();
-          callback_manager_.Enqueue(std::move(callback), current_epoch);
+          callback_manager_.Enqueue(Acknowledged(callback), current_epoch);
           if (checkpoint_manager_.IsWAL()) {
             logger_.Enqueue(tx.tx_pimpl_->write_set_, current_epoch);
           }
@@ -129,9 +132,20 @@ class Database::Impl {
         }
 
         epoch_framework_.MakeMeOffline();
+        executing_.fetch_sub(1);
       });
       if (success) break;
     }
+  }
+
+  // Wraps the callback of a committed transaction so that Fence() can wait
+  // for it: counted from now until the callback has returned.
+  CallbackType Acknowledged(CallbackType callback) {
+    unacknowledged_.fetch_add(1);
+    return [this, callback = std::move(callback)](TxStatus status) {
+      callback(status);
+      unacknowledged_.fetch_sub(1);
+    };
   }
 
   Transaction& BeginTransaction() {
@@ -166,7 +180,8 @@ class Database::Impl {
 
       tx.tx_pimpl_->current_status_ = TxStatus::Committed;
       const auto current_epoch = epoch_framework_.GetMyThreadLocalEpoch();
-      callback_manager_.Enqueue(std::move(clbk), current_epoch, true);
+      callback_manager_.Enqueue(Acknowledged(std::move(clbk)), current_epoch,
+                                true);
 
       if (checkpoint_manager_.IsWAL()) {
         logger_.Enqueue(tx.tx_pimpl_->write_set_, current_epoch, true);
@@ -194,8 +209,30 @@ class Database::Impl {
   }
 
   void RequestCallbacks() {
-    const auto current_epoch = epoch_framework_.GetGlobalEpoch();
-    callback_manager_.ExecuteCallbacks(current_epoch);
+    // Only callbacks of durable transactions may run: the global epoch is
+    // not the durable epoch, and a transaction of an epoch above the durable
+    // one can still be lost by a crash.
+    callback_manager_.ExecuteCallbacks(DurableEpoch());
+  }
+
+  /**
+   * The durable epoch: every committed transaction of an epoch at most this
+   * one survives a crash (or, without durability, has ended along with every
+   * transaction of its epoch). Callbacks are released up to it.
+   *  - WAL (with or without checkpoints): the durable epoch of the logs.
+   *  - Checkpoint: a completed checkpoint of version V holds the transactions
+   *    of the epochs below V, so the durable epoch is V - 1.
+   *  - None: when the global epoch is G, no thread is online at an epoch
+   *    below G - 1, so every transaction of an epoch up to G - 2 has ended.
+   */
+  EpochNumber DurableEpoch() {
+    if (checkpoint_manager_.IsWAL()) return logger_.GetDurableEpoch();
+    if (checkpoint_manager_.IsCheckpoint()) {
+      const auto completed = checkpoint_manager_.GetCheckpointCompletedEpoch();
+      return completed > 0 ? completed - 1 : 0;
+    }
+    const auto global = epoch_framework_.GetGlobalEpoch();
+    return global >= 2 ? global - 2 : 0;
   }
 
   EpochNumber GetMyThreadLocalEpoch() {
@@ -203,44 +240,40 @@ class Database::Impl {
   }
 
   /**
-   * Ensures that (1) all pending operations are completed, (2) all callbacks
-   * have been executed, and (3) all index updates have been fully applied and
-   * are visible to subsequent operations.
+   * Ensures that (1) every transaction submitted by ExecuteTransaction()
+   * before the call has ended, (2) the callback of every committed
+   * transaction, of either interface, queued before the call has run, and
+   * (3) every index update of these transactions has been applied and is
+   * visible to later operations.
    *
-   * Note: Due to the dependency on the implementation of
-   * moodycamel::concurrentqueue, callbacks are executed **after**
-   * try_dequeue(). This means the queue size can become zero even if some
-   * callbacks have not yet been executed. As a result, the current
-   * `WaitForAllCallbacksToBeExecuted()` does not strictly behave as its name
-   * suggests (since it only checks if the queue length is zero).
-   *
-   * To address this problem, an atomic variable `latest_callbacked_epoch_` is
-   * used as a workaround to ensure proper waiting.
+   * (1) and (2) are waited for by counting: executing_ counts a pool
+   * transaction from its submission until its job has finished, and
+   * unacknowledged_ counts a committed transaction's callback from its
+   * queueing until it has returned. Waiting for the queues to look empty does
+   * not suffice: a thread that has run its marker can steal a transaction
+   * from another queue and still be running it, and a callback taken out of
+   * a queue may not have run yet.
    */
   void Fence() {
-    epoch_framework_.Sync();
-    thread_pool_.WaitForQueuesToBecomeEmpty();
-
-    // Must be captured after the wait above: a transaction's epoch is
-    // assigned at dequeue time, not submission time, so a still-queued
-    // transaction could get tagged with a later epoch than one sampled
-    // earlier, letting Fence() return before it's actually durable.
-    const auto current_epoch = epoch_framework_.GetGlobalEpoch();
+    WaitUntilZero(executing_);
 
     const bool skip_checkpoint_wait = destructing_.load() &&
                                       !checkpoint_manager_.IsWAL() &&
                                       checkpoint_manager_.IsCheckpoint();
-    if (!skip_checkpoint_wait) {
-      callback_manager_.WaitForAllCallbacksToBeExecuted();
-      // Spin-wait with yield for better performance in the critical path
-      while (latest_callbacked_epoch_.load() < current_epoch) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
-      }
-    }
-    // Wait for all index updates to be linearizable
-    // This ensures that all insertions/deletions are visible in the index
+    if (!skip_checkpoint_wait) WaitUntilZero(unacknowledged_);
+
+    // Every transaction counted above ran at an epoch at most the global
+    // epoch now; after two advances the index manager's stable epoch has
+    // reached it, so waiting for the index applies their insertions.
+    epoch_framework_.Sync();
     table_dictionary_.ForEachTable(
         [](Table& table) { table.WaitForIndexIsLinearizable(); });
+  }
+
+  static void WaitUntilZero(const std::atomic<size_t>& counter) {
+    while (counter.load() != 0) {
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
   }
   const Config& GetConfig() const { return config_; }
 
@@ -256,21 +289,12 @@ class Database::Impl {
             [&, old_epoch]() { logger_.FlushLogs(old_epoch); });
       }
 
-      EpochNumber durable = old_epoch;
-      if (checkpoint_manager_.IsWAL()) {
-        durable = logger_.FlushDurableEpoch();
-      } else if (checkpoint_manager_.IsCheckpoint()) {
-        durable = checkpoint_manager_.GetCheckpointCompletedEpoch();
-      }
+      if (checkpoint_manager_.IsWAL()) logger_.FlushDurableEpoch();
+      const EpochNumber durable = DurableEpoch();
 
       // Execute Callbacks
-      thread_pool_.EnqueueForAllThreads([&, durable]() {
-        callback_manager_.ExecuteCallbacks(durable);
-        auto curr = latest_callbacked_epoch_.load();
-        while (curr < durable &&
-               !latest_callbacked_epoch_.compare_exchange_weak(curr, durable)) {
-        }
-      });
+      thread_pool_.EnqueueForAllThreads(
+          [&, durable]() { callback_manager_.ExecuteCallbacks(durable); });
 
       if (checkpoint_manager_.IsCheckpoint()) {
         auto checkpoint_completed =
@@ -368,7 +392,8 @@ class Database::Impl {
   Callback::CallbackManager callback_manager_;
   EpochFramework epoch_framework_;
   TableDictionary table_dictionary_;
-  std::atomic<EpochNumber> latest_callbacked_epoch_{1};
+  std::atomic<size_t> executing_{0};
+  std::atomic<size_t> unacknowledged_{0};
   Recovery::CPRManager checkpoint_manager_;
   std::atomic<bool> destructing_{false};
   ThreadPool thread_pool_;

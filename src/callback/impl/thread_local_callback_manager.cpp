@@ -43,6 +43,10 @@ void ThreadLocalCallbackManager::Enqueue(
     my_storage->size.fetch_add(1, std::memory_order_release);
   }
 }
+// Runs the callbacks of every transaction whose epoch is at most
+// stable_epoch: the caller passes the durable epoch, the largest epoch all of
+// whose transactions are durable. Both queues use the same test, so a
+// transaction is acknowledged at the same point whichever interface ran it.
 void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
   auto* queues = thread_key_storage_.Get();
   auto& callback_queue = queues->callback_queue;
@@ -78,7 +82,7 @@ void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
     for (;;) {
       if (callback_queue.empty()) break;
       auto& entry = callback_queue.front();
-      if (entry.first < stable_epoch) {
+      if (entry.first <= stable_epoch) {
         entry.second(TxStatus::Committed);
         callback_queue.pop();
         queues->size.fetch_sub(1, std::memory_order_release);

@@ -18,6 +18,7 @@
 
 #include <lineairdb/config.h>
 
+#include <atomic>
 #include <fstream>
 #include <memory>
 #include <msgpack.hpp>
@@ -72,7 +73,9 @@ class Logger {
 
  private:
   std::unique_ptr<LoggerBase> logger_;
-  EpochNumber durable_epoch_;
+  // Every transaction of an epoch at most this one is durable. Written by the
+  // epoch thread only after the number is synced to its file; read by others.
+  std::atomic<EpochNumber> durable_epoch_;
   int durable_epoch_fd_{-1};
   std::string work_dir_;
 };

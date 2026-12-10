@@ -97,3 +97,54 @@ TEST_F(HandlerTransactionTest, UserAbort) {
     });
   }
 }
+
+TEST_F(HandlerTransactionTest, IsCommittedIsFalseUnlessCommitted) {
+  // Assertions after EndTransaction(): a transaction left open would keep
+  // the database from closing.
+  auto& tx = db_->BeginTransaction();
+  const bool running = tx.IsRunning();
+  const bool committed_while_running = tx.IsCommitted();
+  tx.Abort();
+  const bool aborted = tx.IsAborted();
+  const bool committed_after_abort = tx.IsCommitted();
+  db_->EndTransaction(tx, [](auto) {});
+  ASSERT_TRUE(running);
+  ASSERT_FALSE(committed_while_running);
+  ASSERT_TRUE(aborted);
+  ASSERT_FALSE(committed_after_abort);
+}
+
+TEST_F(HandlerTransactionTest, RequestCallbacksWaitsForDurability) {
+  // With checkpoints only and no checkpoint completing, no commit is durable:
+  // RequestCallbacks() must not report one as Committed.
+  db_.reset(nullptr);
+  std::filesystem::remove_all(config_.work_dir);
+  LineairDB::Config config;
+  config.durability = LineairDB::Config::DurabilityStrategy::Checkpoint;
+  config.checkpoint_period = 3600 * 1000;  // no round within the test
+  config.enable_recovery = false;
+  db_ = std::make_unique<LineairDB::Database>(config);
+
+  // Get the first round behind: with no round yet, the first tick that sees
+  // a write starts one at once. The next is then an hour away.
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("bob", 1);
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->WaitForCheckpoint();
+
+  std::atomic<bool> called{false};
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("alice", 1);
+    ASSERT_TRUE(db_->EndTransaction(tx, [&](auto) { called.store(true); }));
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (std::chrono::steady_clock::now() < deadline) {
+    db_->RequestCallbacks();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_FALSE(called.load());
+}

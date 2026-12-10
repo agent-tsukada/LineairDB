@@ -80,7 +80,7 @@ class Transaction {
    */
   TxStatus GetCurrentStatus();
   bool IsRunning() { return GetCurrentStatus() == TxStatus::Running; }
-  bool IsCommitted() { return GetCurrentStatus() == TxStatus::Aborted; }
+  bool IsCommitted() { return GetCurrentStatus() == TxStatus::Committed; }
   bool IsAborted() { return GetCurrentStatus() == TxStatus::Aborted; }
 
   /**

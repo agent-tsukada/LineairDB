@@ -91,15 +91,18 @@ EpochNumber Logger::FlushDurableEpoch() {
   // below it (Database::Impl::EndTransaction holds the durable epoch below
   // the epoch of a handler transaction until its record is written); that
   // only keeps the durable epoch where it is.
+  const EpochNumber current = durable_epoch_.load();
   if (min_flushed_epoch == EpochFramework::THREAD_OFFLINE ||
-      min_flushed_epoch <= durable_epoch_) {
-    return durable_epoch_;
+      min_flushed_epoch <= current) {
+    return current;
   }
 
-  durable_epoch_ = min_flushed_epoch;
+  // The number is published (and callbacks released by it) only after it is
+  // synced to its file: a reader of GetDurableEpoch() must not see a value
+  // that a crash could still take back.
   char buf[20];
   std::fill_n(buf, 20, ' ');
-  std::string val_str = std::to_string(durable_epoch_);
+  std::string val_str = std::to_string(min_flushed_epoch);
   std::copy(val_str.begin(), val_str.end(), buf);
 
   ssize_t written = pwrite(durable_epoch_fd_, buf, 20, 0);
@@ -113,11 +116,12 @@ EpochNumber Logger::FlushDurableEpoch() {
     exit(1);
   }
 
-  return durable_epoch_;
+  durable_epoch_.store(min_flushed_epoch);
+  return min_flushed_epoch;
 }
 
-EpochNumber Logger::GetDurableEpoch() { return durable_epoch_; }
-void Logger::SetDurableEpoch(const EpochNumber e) { durable_epoch_ = e; }
+EpochNumber Logger::GetDurableEpoch() { return durable_epoch_.load(); }
+void Logger::SetDurableEpoch(const EpochNumber e) { durable_epoch_.store(e); }
 
 EpochNumber Logger::GetDurableEpochFromLog() {
   std::ifstream file(DurableEpochNumberFileName,
