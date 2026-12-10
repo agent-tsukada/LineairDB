@@ -84,10 +84,12 @@ size_t DoTransactionsOnMultiThreads(
         std::this_thread::sleep_for(std::chrono::nanoseconds(1));
       }
       db->ExecuteTransaction(tx, [&](const auto status) {
-        terminated++;
+        // terminated last: the caller returns, and these counters go, as
+        // soon as it reaches the number of transactions.
         if (status == LineairDB::TxStatus::Committed) {
           committed++;
         }
+        terminated++;
       });
     }));
   }
