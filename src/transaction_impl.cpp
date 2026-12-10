@@ -34,11 +34,24 @@ namespace LineairDB {
 
 namespace {
 std::atomic<TransactionIdentifier> next_transaction_identifier{1};
+
+// Identifiers are handed to each thread in ranges, so that beginning a
+// transaction does not touch a counter shared by all threads.
+TransactionIdentifier NewTransactionIdentifier() {
+  constexpr TransactionIdentifier kRange = 1024;
+  thread_local TransactionIdentifier next = 0, limit = 0;
+  if (next == limit) {
+    next = next_transaction_identifier.fetch_add(kRange,
+                                                 std::memory_order_relaxed);
+    limit = next + kRange;
+  }
+  return next++;
 }
+}  // namespace
 
 Transaction::Impl::Impl(Database::Impl* db_pimpl) noexcept
     : current_status_(TxStatus::Running),
-      id_(next_transaction_identifier.fetch_add(1, std::memory_order_relaxed)),
+      id_(NewTransactionIdentifier()),
       db_pimpl_(db_pimpl),
       config_ref_(db_pimpl_->GetConfig()),
       current_table_(nullptr) {

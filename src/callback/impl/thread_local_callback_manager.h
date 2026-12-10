@@ -25,6 +25,7 @@
 #include "callback/callback_manager_base.h"
 #include "concurrentqueue.h"  // moodycamel::concurrentqueue
 #include "types/definitions.h"
+#include "util/completion_counter.h"
 #include "util/thread_key_storage.h"
 
 namespace LineairDB {
@@ -40,18 +41,20 @@ class ThreadLocalCallbackManager final : public CallbackManagerBase {
   void WaitForAllCallbacksToBeExecuted() final override;
 
  private:
+  // A queued callback, with the counts it is to be reported done in.
+  struct Entry {
+    EpochNumber epoch;
+    LineairDB::Database::CallbackType callback;
+    CompletionCounter::Shard* shard;
+  };
+
   struct ThreadLocalStorageNode {
    public:
-    ThreadLocalStorageNode() : size(0) {}
-    std::queue<std::pair<EpochNumber, LineairDB::Database::CallbackType>>
-        callback_queue;
-    std::atomic<size_t> size;
+    std::queue<Entry> callback_queue;
   };
 
   struct WorkStealingQueueNode {
-    moodycamel::ConcurrentQueue<
-        std::pair<EpochNumber, LineairDB::Database::CallbackType>>
-        queue;
+    moodycamel::ConcurrentQueue<Entry> queue;
   };
 
  private:
@@ -63,6 +66,10 @@ class ThreadLocalCallbackManager final : public CallbackManagerBase {
   ThreadKeyStorage<WorkStealingQueueNode*> thread_local_work_steal_queue_;
   std::mutex list_lock_;
   std::atomic<size_t> work_steal_queue_size_;
+  // Callbacks queued and run, so that WaitForAllCallbacksToBeExecuted() can
+  // wait for a callback taken out of a queue until it has run, not only
+  // until the queues look empty.
+  CompletionCounter queued_callbacks_;
 };
 
 }  // namespace Callback

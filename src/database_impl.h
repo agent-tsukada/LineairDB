@@ -32,6 +32,7 @@
 #include "thread_pool/thread_pool.h"
 #include "transaction_impl.h"
 #include "util/backoff.hpp"
+#include "util/completion_counter.h"
 #include "util/epoch_framework.hpp"
 #include "util/logger.hpp"
 #include "util/reclaimer.h"
@@ -96,62 +97,53 @@ class Database::Impl {
   void ExecuteTransaction(ProcedureType proc, CallbackType clbk,
                           std::optional<CallbackType> prclbk) {
     // Counted from submission until the job has finished (see Fence()).
-    executing_.fetch_add(1);
+    auto* submitted = executing_.Start();
     for (;;) {
-      bool success = thread_pool_.Enqueue([&, transaction_procedure = proc,
-                                           callback = clbk,
-                                           precommit_clbk = prclbk]() {
-        if (checkpoint_manager_.IsWAL()) {
-          logger_.HoldIfUnregistered(epoch_framework_.GetGlobalEpoch());
-        }
-        epoch_framework_.MakeMeOnline();
-        Transaction tx(this);
+      bool success = thread_pool_.Enqueue(
+          [&, transaction_procedure = proc, callback = clbk,
+           precommit_clbk = prclbk, submitted]() {
+            if (checkpoint_manager_.IsWAL()) {
+              logger_.HoldIfUnregistered(epoch_framework_.GetGlobalEpoch());
+            }
+            epoch_framework_.MakeMeOnline();
+            Transaction tx(this);
 
-        transaction_procedure(tx);
-        if (tx.IsAborted()) {
-          if (precommit_clbk)
-            precommit_clbk.value()(LineairDB::TxStatus::Aborted);
-          callback(LineairDB::TxStatus::Aborted);
-          epoch_framework_.MakeMeOffline();
-          executing_.fetch_sub(1);
-          return;
-        }
+            transaction_procedure(tx);
+            if (tx.IsAborted()) {
+              if (precommit_clbk)
+                precommit_clbk.value()(LineairDB::TxStatus::Aborted);
+              callback(LineairDB::TxStatus::Aborted);
+              epoch_framework_.MakeMeOffline();
+              CompletionCounter::Finish(submitted);
+              return;
+            }
 
-        bool committed = tx.Precommit();
-        if (committed) {
-          tx.tx_pimpl_->PostProcessing(TxStatus::Committed);
+            bool committed = tx.Precommit();
+            if (committed) {
+              tx.tx_pimpl_->PostProcessing(TxStatus::Committed);
 
-          if (precommit_clbk.has_value()) {
-            precommit_clbk.value()(TxStatus::Committed);
-          }
-          const auto current_epoch = epoch_framework_.GetMyThreadLocalEpoch();
-          callback_manager_.Enqueue(Acknowledged(callback), current_epoch);
-          if (checkpoint_manager_.IsWAL()) {
-            logger_.Enqueue(tx.tx_pimpl_->write_set_, current_epoch);
-          }
-        } else {
-          tx.tx_pimpl_->PostProcessing(TxStatus::Aborted);
-          if (precommit_clbk.has_value()) {
-            precommit_clbk.value()(TxStatus::Aborted);
-          }
-          callback(LineairDB::TxStatus::Aborted);
-        }
+              if (precommit_clbk.has_value()) {
+                precommit_clbk.value()(TxStatus::Committed);
+              }
+              const auto current_epoch =
+                  epoch_framework_.GetMyThreadLocalEpoch();
+              callback_manager_.Enqueue(callback, current_epoch);
+              if (checkpoint_manager_.IsWAL()) {
+                logger_.Enqueue(tx.tx_pimpl_->write_set_, current_epoch);
+              }
+            } else {
+              tx.tx_pimpl_->PostProcessing(TxStatus::Aborted);
+              if (precommit_clbk.has_value()) {
+                precommit_clbk.value()(TxStatus::Aborted);
+              }
+              callback(LineairDB::TxStatus::Aborted);
+            }
 
-        epoch_framework_.MakeMeOffline();
-        executing_.fetch_sub(1);
-      });
+            epoch_framework_.MakeMeOffline();
+            CompletionCounter::Finish(submitted);
+          });
       if (success) break;
     }
-  }
-
-  // Wraps the callback of a committed transaction so that Fence() can wait
-  // for it: counted from now until the callback has returned.
-  CallbackType Acknowledged(CallbackType callback) {
-    unacknowledged_.fetch_add(1);
-    return [this, callback = std::move(callback)](TxStatus status) {
-      callback(status);
-      unacknowledged_.fetch_sub(1);
-    };
   }
 
   Transaction& BeginTransaction() {
@@ -187,8 +179,7 @@ class Database::Impl {
 
       tx.tx_pimpl_->current_status_ = TxStatus::Committed;
       const auto current_epoch = epoch_framework_.GetMyThreadLocalEpoch();
-      callback_manager_.Enqueue(Acknowledged(std::move(clbk)), current_epoch,
-                                true);
+      callback_manager_.Enqueue(std::move(clbk), current_epoch, true);
 
       if (checkpoint_manager_.IsWAL()) {
         logger_.Enqueue(tx.tx_pimpl_->write_set_, current_epoch, true);
@@ -254,21 +245,24 @@ class Database::Impl {
    * (3) every index update of these transactions has been applied and is
    * visible to later operations.
    *
-   * (1) and (2) are waited for by counting: executing_ counts a pool
-   * transaction from its submission until its job has finished, and
-   * unacknowledged_ counts a committed transaction's callback from its
-   * queueing until it has returned. Waiting for the queues to look empty does
-   * not suffice: a thread that has run its marker can steal a transaction
-   * from another queue and still be running it, and a callback taken out of
-   * a queue may not have run yet.
+   * (1) and (2) are waited for by counting (per thread, see
+   * CompletionCounter): executing_ counts a pool transaction from its
+   * submission until its job has finished, and the callback manager counts a
+   * committed transaction's callback from its queueing until it has
+   * returned. Waiting for the queues to look empty does not suffice: a
+   * thread that has run its marker can steal a transaction from another
+   * queue and still be running it, and a callback taken out of a queue may
+   * not have run yet.
    */
   void Fence() {
-    WaitUntilZero(executing_);
+    executing_.WaitForAllStarted();
 
     const bool skip_checkpoint_wait = destructing_.load() &&
                                       !checkpoint_manager_.IsWAL() &&
                                       checkpoint_manager_.IsCheckpoint();
-    if (!skip_checkpoint_wait) WaitUntilZero(unacknowledged_);
+    if (!skip_checkpoint_wait) {
+      callback_manager_.WaitForAllCallbacksToBeExecuted();
+    }
 
     // Every transaction counted above ran at an epoch at most the global
     // epoch now; after two advances the index manager's stable epoch has
@@ -278,11 +272,6 @@ class Database::Impl {
         [](Table& table) { table.WaitForIndexIsLinearizable(); });
   }
 
-  static void WaitUntilZero(const std::atomic<size_t>& counter) {
-    while (counter.load() != 0) {
-      std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-  }
   const Config& GetConfig() const { return config_; }
 
   // NOTE: Called by a special thread managed by EpochFramework, before the
@@ -421,8 +410,7 @@ class Database::Impl {
   // Destroyed after the tables and the thread pool, declared later.
   Reclaimer reclaimer_;
   TableDictionary table_dictionary_;
-  std::atomic<size_t> executing_{0};
-  std::atomic<size_t> unacknowledged_{0};
+  CompletionCounter executing_;
   Recovery::CPRManager checkpoint_manager_;
   std::atomic<bool> destructing_{false};
   ThreadPool thread_pool_;

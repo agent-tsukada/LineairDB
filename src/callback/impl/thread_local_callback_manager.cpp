@@ -30,17 +30,17 @@ ThreadLocalCallbackManager::ThreadLocalCallbackManager()
 void ThreadLocalCallbackManager::Enqueue(
     const LineairDB::Database::CallbackType& callback, EpochNumber epoch,
     bool entrusting) {
+  auto* shard = queued_callbacks_.Start();
   if (entrusting) {
     // The callee thread is not willing to manage this callback.
     // Enqueue to work-stealing queue.
     auto* my_work_steal_queue = GetMyWorkStealingQueue();
-    my_work_steal_queue->queue.enqueue({epoch, callback});
+    my_work_steal_queue->queue.enqueue({epoch, callback, shard});
 
   } else {
     // The caller thread manages the callback. Enqueue to thread-local queue.
     auto* my_storage = thread_key_storage_.Get();
-    my_storage->callback_queue.push({epoch, callback});
-    my_storage->size.fetch_add(1, std::memory_order_release);
+    my_storage->callback_queue.push({epoch, callback, shard});
   }
 }
 // Runs the callbacks of every transaction whose epoch is at most
@@ -63,13 +63,14 @@ void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
 
       for (;;) {
         if (queue.size_approx() == 0) break;
-        std::pair<EpochNumber, LineairDB::Database::CallbackType> pair;
-        auto dequeued = queue.try_dequeue(pair);
+        Entry entry;
+        auto dequeued = queue.try_dequeue(entry);
         if (!dequeued) break;
-        if (pair.first <= stable_epoch) {
-          pair.second(TxStatus::Committed);
+        if (entry.epoch <= stable_epoch) {
+          entry.callback(TxStatus::Committed);
+          CompletionCounter::Finish(entry.shard);
         } else {
-          queue.enqueue(std::move(pair));
+          queue.enqueue(std::move(entry));
           break;
         }
       }
@@ -82,41 +83,20 @@ void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
     for (;;) {
       if (callback_queue.empty()) break;
       auto& entry = callback_queue.front();
-      if (entry.first <= stable_epoch) {
-        entry.second(TxStatus::Committed);
+      if (entry.epoch <= stable_epoch) {
+        entry.callback(TxStatus::Committed);
+        CompletionCounter::Finish(entry.shard);
         callback_queue.pop();
-        queues->size.fetch_sub(1, std::memory_order_release);
       } else {
         break;
       }
     }
   }
 }
+// Waits until every callback queued before the call has run (not only been
+// taken out of its queue).
 void ThreadLocalCallbackManager::WaitForAllCallbacksToBeExecuted() {
-  thread_key_storage_.ForEach(
-      [&](const ThreadLocalStorageNode* thread_local_node) {
-        for (;;) {
-          if (thread_local_node->size.load(std::memory_order_acquire) == 0) {
-            break;
-          }
-          std::this_thread::yield();
-        }
-      });
-
-  size_t checked = 0;
-  const size_t work_steal_queue_size = work_steal_queue_size_.load();
-  if (0 == work_steal_queue_size) return;
-  auto itr = work_steal_queues_.begin();
-  for (;;) {
-    for (;;) {
-      if (itr->queue.size_approx() == 0) break;
-      std::this_thread::yield();
-    }
-    checked++;
-    if (checked == work_steal_queue_size) break;
-    itr++;
-  }
-  // Here we observed empty queue for all thread.
+  queued_callbacks_.WaitForAllStarted();
 }
 
 ThreadLocalCallbackManager::WorkStealingQueueNode*
