@@ -252,7 +252,9 @@ class Database::Impl {
    * returned. Waiting for the queues to look empty does not suffice: a
    * thread that has run its marker can steal a transaction from another
    * queue and still be running it, and a callback taken out of a queue may
-   * not have run yet.
+   * not have run yet. Transactions submitted and callbacks queued after the
+   * call are not waited for, so Fence() returns while other threads keep
+   * submitting.
    */
   void Fence() {
     executing_.WaitForAllStarted();

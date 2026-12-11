@@ -239,3 +239,46 @@ TEST_F(DatabaseTest, NoConfigTransaction) {
          ASSERT_EQ(size_t(0), tx.Read("bob").second);
        }});
 }
+
+TEST_F(DatabaseTest, FenceReturnsWhileAnotherThreadKeepsSubmitting) {
+  // Fence() waits for what was submitted before it, not for what another
+  // thread submits meanwhile. (Its counts had to be seen balanced, which
+  // under a steady load of committing transactions is never.)
+  std::atomic<bool> stop{false};
+  std::thread load([&]() {
+    for (uint64_t n = 0; !stop.load(); n++) {
+      db_->ExecuteTransaction(
+          [n](LineairDB::Transaction& tx) {
+            tx.Write<uint64_t>("load" + std::to_string(n % 64), n);
+          },
+          [](auto) {});
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+  std::atomic<bool> mine{false};
+  db_->ExecuteTransaction(
+      [](LineairDB::Transaction& tx) { tx.Write<int>("mine", 1); },
+      [&](auto status) {
+        if (status == LineairDB::TxStatus::Committed) mine.store(true);
+      });
+  std::atomic<bool> fenced{false};
+  bool mine_at_fence = false;
+  std::thread fencer([&]() {
+    db_->Fence();
+    mine_at_fence = mine.load();
+    fenced.store(true);
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!fenced.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool fenced_during_load = fenced.load();
+  stop.store(true);
+  load.join();
+  fencer.join();
+  ASSERT_TRUE(fenced_during_load);
+  ASSERT_TRUE(mine_at_fence);
+}

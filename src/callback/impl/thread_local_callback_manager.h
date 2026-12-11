@@ -45,7 +45,7 @@ class ThreadLocalCallbackManager final : public CallbackManagerBase {
   struct Entry {
     EpochNumber epoch;
     LineairDB::Database::CallbackType callback;
-    CompletionCounter::Shard* shard;
+    CompletionCounter::Ticket shard;
   };
 
   struct ThreadLocalStorageNode {
