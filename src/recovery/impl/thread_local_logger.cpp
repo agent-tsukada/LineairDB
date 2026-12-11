@@ -28,6 +28,7 @@
 #include <lineairdb/database.h>
 #include <lineairdb/tx_status.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <filesystem>
@@ -51,18 +52,26 @@ ThreadLocalLogger::ThreadLocalLogger(const Config& config)
 
 namespace {
 
-// A node's state: [epoch:32][ticket:31][written:1].
-constexpr uint64_t Pack(EpochNumber epoch, uint32_t ticket, bool written) {
-  return (static_cast<uint64_t>(epoch) << 32) |
-         (static_cast<uint64_t>(ticket & 0x7fffffffu) << 1) |
-         (written ? 1u : 0u);
+// A node's state: [epoch:32][ticket:32].
+constexpr uint64_t Pack(EpochNumber epoch, uint32_t ticket) {
+  return (static_cast<uint64_t>(epoch) << 32) | ticket;
 }
 constexpr EpochNumber EpochOf(uint64_t state) {
   return static_cast<EpochNumber>(state >> 32);
 }
-constexpr bool IsWritten(uint64_t state) { return (state & 1u) != 0; }
-constexpr uint64_t Offline() {
-  return Pack(EpochFramework::THREAD_OFFLINE, 0, false);
+constexpr uint64_t Offline() { return Pack(EpochFramework::THREAD_OFFLINE, 0); }
+
+// A node's unsynced word: [floor:32][appended:32], floor THREAD_OFFLINE when
+// every record written is synced. One word, so that the epoch thread's
+// clearing of the floor after a sync fails if a record was appended since.
+constexpr uint64_t Unsynced(EpochNumber floor, uint32_t appended) {
+  return (static_cast<uint64_t>(floor) << 32) | appended;
+}
+constexpr EpochNumber FloorOf(uint64_t word) {
+  return static_cast<EpochNumber>(word >> 32);
+}
+constexpr uint32_t AppendedOf(uint64_t word) {
+  return static_cast<uint32_t>(word & 0xffffffffu);
 }
 
 void WriteAll(int fd, const char* data, size_t size, const std::string& path) {
@@ -122,11 +131,14 @@ ThreadLocalLogger::ThreadLocalStorageNode* ThreadLocalLogger::GetMyStorage() {
     ~ThreadExitNotifier() {
       if (auto lock = is_alive.lock()) {
         if (node) {
-          // A record written but not yet synced is synced before the hold
-          // goes: nothing else would sync it.
-          if (IsWritten(node->state.load())) {
+          // Records written but not yet synced are synced before the thread
+          // goes: nothing else might sync them before the durable epoch
+          // passes them.
+          if (FloorOf(node->unsynced.load()) !=
+              EpochFramework::THREAD_OFFLINE) {
             std::lock_guard<std::mutex> guard(node->fd_latch);
             SyncOrExit(node->log_fd, path);
+            node->unsynced.store(Unsynced(EpochFramework::THREAD_OFFLINE, 0));
           }
           node->state.store(Offline());
         }
@@ -140,7 +152,7 @@ ThreadLocalLogger::ThreadLocalStorageNode* ThreadLocalLogger::GetMyStorage() {
 
 void ThreadLocalLogger::RememberMe(const EpochNumber epoch) {
   auto* my_storage = GetMyStorage();
-  my_storage->state.store(Pack(epoch, ++my_storage->ticket, false));
+  my_storage->state.store(Pack(epoch, ++my_storage->ticket));
 }
 
 // A pool thread's node is unregistered (THREAD_OFFLINE) until its first
@@ -155,8 +167,8 @@ void ThreadLocalLogger::HoldIfUnregistered(const EpochNumber global_epoch) {
   auto* my_storage = GetMyStorage();
   if (EpochOf(my_storage->state.load()) != EpochFramework::THREAD_OFFLINE)
     return;
-  my_storage->state.store(Pack(global_epoch > 0 ? global_epoch - 1 : 0,
-                               ++my_storage->ticket, false));
+  my_storage->state.store(
+      Pack(global_epoch > 0 ? global_epoch - 1 : 0, ++my_storage->ticket));
 }
 
 // Appends the buffered records to this thread's log. The file is opened for
@@ -215,21 +227,36 @@ void ThreadLocalLogger::Enqueue(const WriteSetType& ws_ref, EpochNumber epoch,
     // The log record is not persisted when 1) this thread buffers its log
     // records and 2) will be terminated soon after here.
     // To ensure durability, we immediately write the log records. They are
-    // synced by the epoch thread, which then releases this thread's hold on
-    // the durable epoch (GetMinDurableEpochForAllThreads): a sync per
-    // transaction here would make EndTransaction() wait for the disk, while
-    // the commit is acknowledged by its callback, at the durable epoch,
-    // anyway.
+    // synced by the epoch thread before the durable epoch can pass them: a
+    // sync per transaction here would make EndTransaction() wait for the
+    // disk, while the commit is acknowledged by its callback, at the durable
+    // epoch, anyway. Until then the durable epoch is held below them by the
+    // node's unsynced floor, which outlives this transaction's hold: the
+    // thread's next transaction replaces the hold (RememberMe) before the
+    // epoch thread may have come by, and a hold carrying the "not yet
+    // synced" mark, as before, was then overwritten and the record never
+    // synced, while the durable epoch passed it.
     Append(my_storage);
-    const auto state = my_storage->state.load();
-    my_storage->state.store(Pack(EpochOf(state), my_storage->ticket, true));
+    const EpochNumber hold = EpochOf(my_storage->state.load());
+    auto word = my_storage->unsynced.load();
+    for (;;) {
+      const EpochNumber floor = std::min(FloorOf(word), hold);
+      if (my_storage->unsynced.compare_exchange_weak(
+              word, Unsynced(floor, AppendedOf(word) + 1))) {
+        break;
+      }
+    }
+    // The floor is set before the hold goes, so the epoch thread, which
+    // reads the hold first and the floor after, sees one or the other.
+    my_storage->state.store(
+        Pack(EpochFramework::THREAD_OFFLINE, ++my_storage->ticket));
   }
 }
 
 void ThreadLocalLogger::FlushLogs(EpochNumber stable_epoch) {
   auto* my_storage = GetMyStorage();
   AppendAndSync(my_storage);
-  my_storage->state.store(Pack(stable_epoch, ++my_storage->ticket, false));
+  my_storage->state.store(Pack(stable_epoch, ++my_storage->ticket));
 }
 
 void ThreadLocalLogger::TruncateLogs(
@@ -316,20 +343,26 @@ void ThreadLocalLogger::TruncateLogs(
   my_storage->log_fd = OpenForAppend(log_filename, WorkingDir);
 }
 
-// Called by the epoch thread. A handler thread's record written but not yet
-// synced is synced here, and the thread's hold released, unless the thread
-// has moved on to another hold meanwhile (the ticket tells).
+// Called by the epoch thread. Records a handler thread has written but not
+// synced are synced here (their unsynced floor then goes), so they need not
+// hold the durable epoch any more. The hold is read before the floor: a
+// thread sets its floor before it releases its hold, so a record whose hold
+// is seen released has its floor seen.
 EpochNumber ThreadLocalLogger::GetMinDurableEpochForAllThreads() {
   EpochNumber min_flushed_epoch = EpochFramework::THREAD_OFFLINE;
   thread_key_storage_.ForEach([&](ThreadLocalStorageNode* node) {
-    auto state = node->state.load();
-    if (IsWritten(state)) {
+    const auto state = node->state.load();
+    auto word = node->unsynced.load();
+    if (FloorOf(word) != EpochFramework::THREAD_OFFLINE) {
       {
         std::lock_guard<std::mutex> guard(node->fd_latch);
         SyncOrExit(node->log_fd, GetLogFileName(node->thread_id));
       }
-      if (node->state.compare_exchange_strong(state, Offline())) return;
-      // state now holds the thread's newer hold: it counts below.
+      // Fails if a record was appended after the load: it may have missed
+      // the sync, and its floor (at most this one) stays for the next time.
+      // Either way the records of the floor read are synced now.
+      node->unsynced.compare_exchange_strong(
+          word, Unsynced(EpochFramework::THREAD_OFFLINE, AppendedOf(word)));
     }
     const EpochNumber epoch = EpochOf(state);
     if (epoch == EpochFramework::THREAD_OFFLINE) return;
