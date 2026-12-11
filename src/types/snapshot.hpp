@@ -29,12 +29,11 @@ struct Snapshot {
   std::string key;
   DataItem data_item_copy;
   DataItem* index_cache;
-  bool is_read_modify_write;
   std::string table_name;
 
   Snapshot(const std::string_view k, const std::byte v[], const size_t s,
            DataItem* const i, std::string_view tn, const TransactionId ver = 0)
-      : key(k), index_cache(i), is_read_modify_write(false), table_name(tn) {
+      : key(k), index_cache(i), table_name(tn) {
     data_item_copy.Reset(v, s, ver);
   }
   Snapshot(const Snapshot&) = default;

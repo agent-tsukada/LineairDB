@@ -2,7 +2,7 @@
 
 LineairDB is a C++ fast transactional key-value storage library.
 It provides transaction processing for multiple keys with guarantees of both **strict serializability (linearizability)** and **recoverability** (see [Correctness](#Correctness) to further details of these properties).
-LineairDB provides some **novel concurrency-control protocol** that promise scalability for many-core CPUs machines, especially in (or even if) write-intensive and contended workloads (see [NWR](#NWR) to the detail of the protocols or [Benchmark Results](#Benchmark)).
+LineairDB provides optimistic concurrency control (Silo [[Tu13](http://db.csail.mit.edu/pubs/silo.pdf)], the default) and two-phase locking (see [Concurrency control](#ConcurrencyControl)).
 
 #### Notes
 
@@ -29,7 +29,7 @@ LineairDB assumes that the correctness properties of DBMS consist of [strict ser
 
 The Epoch framework is favorable for both property:
 
-- For strict serializability, the number of "concurrent" transactions can increase because transactions in the same epoch commit together at the same time. This nature gives us some possibility of performance optimization. The details are described later in [NWR](#NWR).
+- For strict serializability, the number of "concurrent" transactions can increase because transactions in the same epoch commit together at the same time. This nature gives us some possibility of performance optimization (see [Concurrency control](#ConcurrencyControl)).
 - For recoverability, we no longer have to worry about violating recoverability. Notably, epoch-based group commit has the constraint that all the logs of transactions in an epoch have to be persisted before the commit is returned. Hence, if a transaction reads a dirty value written by another running transaction, it does not commit before the writer commits because these two transactions are in the same epoch. This nature also enables [early lock release] of the exclusive lock.
 
 #### Why "strict" serializability?
@@ -42,20 +42,12 @@ More precisely, a transaction may always read the initial values, even if there 
 even if several years may have passed after the initialization of DBMS, not strictly serializable databases allow such unacceptable results.
 Concurrency control protocols satisfying strict serializability _never_ change the order of transactions when they are not concurrent.
 
-## Non-visible Write Rule (NWR) {#NWR}
+## Concurrency control {#ConcurrencyControl}
 
-LineairDB provides some novel extended concurrency control protocols, named _"NWR"_ (e.g., LineairDB provides Silo [[Tu13](http://db.csail.mit.edu/pubs/silo.pdf)] and its extended protocol, named SiloNWR).
-NWR-protocols have great performance in write-intensive and contended workloads, that includes _"blind-writes"_.
-The scalability of NWR extension is obtained by omitting unnecessary write operations.
-Briefly, LineairDB **reorders concurrent transactions** and omits some write operations.
-Remind that transactions in an epoch are grouped; the nature of epoch-based group commit is favorable for NWR;
-Since transactions in the same epoch are committed at the same time, we can say that transactions in the same epoch are concurrent, and can be reordered.
+LineairDB provides Silo [[Tu13](http://db.csail.mit.edu/pubs/silo.pdf)] (`Config::ConcurrencyControl::Silo`, the default) and two-phase locking with no-wait deadlock avoidance (`Config::ConcurrencyControl::TwoPhaseLocking`).
 
-NWR can omit blind write operations, which are insert or no-read update-only operations.
-If you have blind write operations in your use case, choosing NWR-protocols is recommended strongly.
-Because unnecessary write operations are omitted, LineairDB improves the processing speed of transactions dramatically.
-
-The correctness of transaction processing in LineairDB is proved based on the multi-version serializability theory. See the research paper [at this link](https://arxiv.org/abs/1904.08119).
+Earlier versions also provided SiloNWR, an extension of Silo with the _"Non-visible Write Rule"_ (NWR): it reordered concurrent transactions of an epoch and omitted blind writes (see the research paper [at this link](https://arxiv.org/abs/1904.08119)).
+It has been removed: as implemented, its omission could commit histories that no serial order explains, and could lose a write already reported as committed after another transaction aborted.
 
 # Example
 
@@ -90,9 +82,9 @@ This benchmark is executed in the following environments:
 
 <img src=./epoch1000.json.png width=400px/>
 
-SiloNWR, our novel concurrency control protocol, achieves excellent performance by omitting transactions without exclusive lockings.
+These results were measured with SiloNWR, which achieved this performance by omitting transactions without exclusive lockings.
 Note that YCSB-A has an operation ratio of Read 50% and (Blind) Write 50%; that is, this is a fairly favorable setting for NWR-protocols.
-If your use case is such a blind write-intensive, then LineairDB can be a great solution.
+SiloNWR has since been removed: as implemented, its omission of blind writes could commit histories that no serial order explains, and could lose a write already reported as committed after another transaction aborted. The default protocol is now Silo; two-phase locking (`TwoPhaseLocking`) is also provided.
 
 <!-- References -->
 

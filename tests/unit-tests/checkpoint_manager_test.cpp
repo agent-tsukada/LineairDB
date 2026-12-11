@@ -122,7 +122,7 @@ TEST_F(CPRManagerWhiteBoxTest,
 
   // Write A (epoch 5): PrecommitWriteSet first, buffer update second --
   // matches Silo's real order, where OnPrecommit runs *before* "Buffer
-  // Update" (see silo_nwr.hpp's Precommit()).
+  // Update" (see silo.hpp's Precommit()).
   cpr.OnPrecommit(write_set_for("AAAA"), /*current_epoch=*/5);
   item.Reset(reinterpret_cast<const std::byte*>("AAAA"), 4);
 
@@ -451,7 +451,7 @@ TEST_F(CPRManagerWhiteBoxTest, SubsequentRoundStartsCleanNoStaleProtection) {
 
 // Regression test for 2PL support: TwoPhaseLockingImpl::Write() calls
 // ProtectStableCopy() directly and *before* eagerly mutating item->buffer,
-// independently of OnPrecommit -- unlike Silo/SiloNWR, where
+// independently of OnPrecommit -- unlike Silo, where
 // PrecommitWriteSet takes the stable copy itself, ahead of "Buffer Update"
 // (see PrecommitWriteSet's comment). This test drives that exact sequence
 // (protect, then mutate, then a separate OnPrecommit call for

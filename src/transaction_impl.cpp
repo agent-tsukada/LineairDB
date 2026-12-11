@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "concurrency_control/concurrency_control_base.h"
-#include "concurrency_control/impl/silo_nwr.hpp"
+#include "concurrency_control/impl/silo.hpp"
 #include "concurrency_control/impl/two_phase_locking.hpp"
 #include "database_impl.h"
 #include "types/snapshot.hpp"
@@ -64,10 +64,6 @@ Transaction::Impl::Impl(Database::Impl* db_pimpl) noexcept
   // transactions. It may be worse on performance because of heap
   // memory allocation. Need to re-implement with composition or templates.
   switch (config_ref_.concurrency_control_protocol) {
-    case Config::ConcurrencyControl::SiloNWR:
-      concurrency_control_ = std::make_unique<ConcurrencyControl::SiloNWR>(
-          std::forward<TransactionReferences>(tx));
-      break;
     case Config::ConcurrencyControl::Silo:
       concurrency_control_ = std::make_unique<ConcurrencyControl::Silo>(
           std::forward<TransactionReferences>(tx));
@@ -79,7 +75,7 @@ Transaction::Impl::Impl(Database::Impl* db_pimpl) noexcept
       break;
 
     default:
-      concurrency_control_ = std::make_unique<ConcurrencyControl::SiloNWR>(
+      concurrency_control_ = std::make_unique<ConcurrencyControl::Silo>(
           std::forward<TransactionReferences>(tx));
 
       break;
@@ -133,23 +129,12 @@ void Transaction::Impl::Write(const std::string_view key,
   // then we have to abort this transaction or throw exception
   EnsureCurrentTable();
 
-  bool is_rmf = false;
-  for (auto& snapshot : read_set_) {
-    if (snapshot.key == key &&
-        snapshot.table_name == current_table_->GetTableName()) {
-      is_rmf = true;
-      snapshot.is_read_modify_write = true;
-      break;
-    }
-  }
-
   for (auto& snapshot : write_set_) {
     if (snapshot.key != key ||
         snapshot.table_name != current_table_->GetTableName())
       continue;
     if (!RegisterInsertion(key, snapshot.index_cache, value, size)) return;
     snapshot.data_item_copy.Reset(value, size);
-    if (is_rmf) snapshot.is_read_modify_write = true;
     return;
   }
 
@@ -158,9 +143,8 @@ void Transaction::Impl::Write(const std::string_view key,
 
   concurrency_control_->Write(key, value, size, index_leaf);
   if (IsAborted()) return;
-  Snapshot sp(key, value, size, index_leaf, current_table_->GetTableName());
-  if (is_rmf) sp.is_read_modify_write = true;
-  write_set_.emplace_back(std::move(sp));
+  write_set_.emplace_back(key, value, size, index_leaf,
+                          current_table_->GetTableName());
 }
 
 // A value written to a key makes the key present; the first time, its

@@ -305,11 +305,10 @@ TEST_P(RestartTest, CheckpointIsAConsistentPrefix) {
   }
 }
 
-const std::array<std::string, 3> RestartProtocols{"Silo", "SiloNWR", "2PL"};
+const std::array<std::string, 2> RestartProtocols{"Silo", "2PL"};
 INSTANTIATE_TEST_SUITE_P(
     ForEachProtocol, RestartTest,
     ::testing::Values(LineairDB::Config::ConcurrencyControl::Silo,
-                      LineairDB::Config::ConcurrencyControl::SiloNWR,
                       LineairDB::Config::ConcurrencyControl::TwoPhaseLocking),
     [](const testing::TestParamInfo<LineairDB::Config::ConcurrencyControl>&
            param) { return RestartProtocols[param.index]; });

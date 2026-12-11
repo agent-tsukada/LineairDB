@@ -41,7 +41,6 @@ rapidjson::Document RunBenchmark(LineairDB::Database&, YCSB::Workload&, bool);
 
 const std::map<std::string, LineairDB::Config::ConcurrencyControl> Protocols = {
     {"Silo", LineairDB::Config::ConcurrencyControl::Silo},
-    {"SiloNWR", LineairDB::Config::ConcurrencyControl::SiloNWR},
     {"2PL", LineairDB::Config::ConcurrencyControl::TwoPhaseLocking},
 };
 
@@ -59,7 +58,7 @@ int main(int argc, char** argv) {
       ("w,workload", "Workload",
        cxxopts::value<std::string>()->default_value("a"))  //
       ("c,cc", "Concurrency control protocol",
-       cxxopts::value<std::string>()->default_value("SiloNWR"))  //
+       cxxopts::value<std::string>()->default_value("Silo"))  //
       ("l,log", "Enable logging",
        cxxopts::value<bool>()->default_value("false"))  //
       ("P,checkpoint", "Enable checkpointing",
@@ -101,7 +100,13 @@ int main(int argc, char** argv) {
   /** Initialize LineairDB **/
   LineairDB::Config config;
   auto protocol = result["cc"].as<std::string>();
-  config.concurrency_control_protocol = Protocols.find(protocol)->second;
+  const auto found = Protocols.find(protocol);
+  if (found == Protocols.end()) {
+    std::cerr << "unknown concurrency control protocol: " << protocol
+              << " (Silo or 2PL)" << std::endl;
+    exit(1);
+  }
+  config.concurrency_control_protocol = found->second;
   config.enable_recovery = false;
   config.durability = result["log"].as<bool>()
                           ? LineairDB::Config::DurabilityStrategy::WAL

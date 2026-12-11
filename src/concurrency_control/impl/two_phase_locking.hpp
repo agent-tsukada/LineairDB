@@ -14,8 +14,8 @@
  *   limitations under the License.
  */
 
-#ifndef LINEAIRDB_TWO_PHASE_LOCKING_NWR_H
-#define LINEAIRDB_TWO_PHASE_LOCKING_NWR_H
+#ifndef LINEAIRDB_TWO_PHASE_LOCKING_H
+#define LINEAIRDB_TWO_PHASE_LOCKING_H
 
 #include <lineairdb/tx_status.h>
 
@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "concurrency_control/concurrency_control_base.h"
-#include "concurrency_control/pivot_object.hpp"
 #include "index/concurrent_table.h"
 #include "types/data_item.hpp"
 #include "types/definitions.h"
@@ -185,4 +184,4 @@ using TwoPhaseLocking = TwoPhaseLockingImpl<DeadLockAvoidanceType::NoWait>;
 
 }  // namespace ConcurrencyControl
 }  // namespace LineairDB
-#endif /* LINEAIRDB_TWO_PHASE_LOCKING_NWR_H */
+#endif /* LINEAIRDB_TWO_PHASE_LOCKING_H */

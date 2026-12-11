@@ -22,7 +22,7 @@ If a user gives a hint, like a read-only flag, to a transaction, it can be execu
 
 ### Next Release
 
-- Additional concurrency control protocols (MVTO, MVTO+NWR)
+- Additional concurrency control protocols (MVTO)
 - TPC-C benchmark
 - Secondary Index
 - Multiple Table

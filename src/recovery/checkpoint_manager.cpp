@@ -206,7 +206,7 @@ void CPRManager::PrecommitWriteSet(const WriteSetType& write_set,
   has_dirty_writes_.store(true, std::memory_order_relaxed);
 
   // item->buffer isn't mutated until after this call, under every protocol
-  // (see Precommit() of silo_nwr.hpp and two_phase_locking.hpp), and
+  // (see Precommit() of silo.hpp and two_phase_locking.hpp), and
   // current_epoch is the epoch the transaction commits in, so this is the
   // right place to take the stable copy.
   for (auto& snapshot : write_set) {

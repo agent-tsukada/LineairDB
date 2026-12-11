@@ -26,6 +26,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -52,11 +53,10 @@ class ConcurrencyControlTest
   virtual void TearDown() { std::filesystem::remove_all(config_.work_dir); }
 };
 
-const std::array<std::string, 3> Protocols{"Silo", "SiloNWR", "2PL"};
+const std::array<std::string, 2> Protocols{"Silo", "2PL"};
 INSTANTIATE_TEST_SUITE_P(
     ForEachProtocol, ConcurrencyControlTest,
     ::testing::Values(LineairDB::Config::ConcurrencyControl::Silo,
-                      LineairDB::Config::ConcurrencyControl::SiloNWR,
                       LineairDB::Config::ConcurrencyControl::TwoPhaseLocking),
     [](const testing::TestParamInfo<LineairDB::Config::ConcurrencyControl>&
            param) { return Protocols[param.index]; });
@@ -245,6 +245,109 @@ TEST_P(ConcurrencyControlTest, UpdateRacingCommittedDelete) {
   } else if (b_committed) {
     // B alone, or A then B (A's write before B's delete).
     ASSERT_FALSE(alice.has_value());
+  }
+}
+
+TEST_P(ConcurrencyControlTest, BlindWriteAfterAnAbortedWriterIsKept) {
+  // P reads z; Q overwrites z and commits; P writes w without reading it and
+  // fails its validation. T then writes w without reading it, in the same
+  // epoch, and commits. Nothing that committed wrote w after T, so w must be
+  // T's value. (SiloNWR left the aborted P recorded as the epoch's first
+  // writer of w and dropped T's write as if P had overwritten it.)
+  TestHelper::DoTransactions(db_.get(), {[](LineairDB::Transaction& tx) {
+                               tx.Write<int>("w", 0);
+                               tx.Write<int>("z", 0);
+                             }});
+  db_->Fence();
+  // Let the epoch of these writes pass, so that P's write is the first of w
+  // in its epoch.
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+  {
+    auto& p = db_->BeginTransaction();
+    p.Read<int>("z");
+    std::thread q([&]() {
+      auto& tx = db_->BeginTransaction();
+      tx.Write<int>("z", 7);
+      db_->EndTransaction(tx, [](auto) {});
+    });
+    q.join();
+    p.Write<int>("w", 1);
+    db_->EndTransaction(p, [](auto) {});
+  }
+  bool t_committed;
+  {
+    auto& t = db_->BeginTransaction();
+    t.Write<int>("w", 3);
+    t_committed = db_->EndTransaction(t, [](auto) {});
+  }
+  db_->Fence();
+
+  std::optional<int> w;
+  TestHelper::DoTransactions(
+      db_.get(), {[&](LineairDB::Transaction& tx) { w = tx.Read<int>("w"); }});
+  // T began after P had ended, so T comes after P whatever P's outcome.
+  if (t_committed) {
+    ASSERT_TRUE(w.has_value());
+    ASSERT_EQ(w.value(), 3);
+  }
+}
+
+TEST_P(ConcurrencyControlTest, BlindWritesAfterAReaderOfTheOldAndTheNew) {
+  // One after another on one thread, most likely in one epoch:
+  //   T1: Write(x, 1)                  (and Write(v, 1) in the second round)
+  //   TR: Read(y) -> 0, Read(x) -> 1   (Read(v) -> 1 in the second round)
+  //   T3: Write(y, 3)
+  //   T2: Write(x, 2), Write(y, 2)
+  // If all commit with TR's reads as shown, x = 1 and y = 3 afterwards (T2's
+  // writes dropped) has no serial order: x = 1 puts T2 before T1; TR read
+  // T1's write, so T1 is before TR; TR read y = 0 although T2 wrote y, so TR
+  // is before T2. (SiloNWR committed both rounds.)
+  for (const bool through_v : {false, true}) {
+    const std::string n = through_v ? "2" : "1";
+    const std::string x = "x" + n, y = "y" + n, v = "v" + n;
+    TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                                 for (const auto& k : {x, y, v}) {
+                                   tx.Write<int>(k, 0);
+                                 }
+                               }});
+    db_->Fence();
+    // Let the epoch of these writes pass.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::optional<int> read_y, read_second;
+    {
+      auto& tx = db_->BeginTransaction();
+      tx.Write<int>(x, 1);
+      if (through_v) tx.Write<int>(v, 1);
+      db_->EndTransaction(tx, [](auto) {});
+    }
+    {
+      auto& tx = db_->BeginTransaction();
+      read_y = tx.Read<int>(y);
+      read_second = tx.Read<int>(through_v ? v : x);
+      db_->EndTransaction(tx, [](auto) {});
+    }
+    {
+      auto& tx = db_->BeginTransaction();
+      tx.Write<int>(y, 3);
+      db_->EndTransaction(tx, [](auto) {});
+    }
+    {
+      auto& tx = db_->BeginTransaction();
+      tx.Write<int>(x, 2);
+      tx.Write<int>(y, 2);
+      db_->EndTransaction(tx, [](auto) {});
+    }
+    db_->Fence();
+    std::optional<int> final_x, final_y;
+    TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                                 final_x = tx.Read<int>(x);
+                                 final_y = tx.Read<int>(y);
+                               }});
+    const bool reads_old_and_new = read_y == 0 && read_second == 1;
+    const bool writes_dropped = final_x == 1 && final_y == 3;
+    ASSERT_FALSE(reads_old_and_new && writes_dropped)
+        << (through_v ? "through v" : "through x");
   }
 }
 

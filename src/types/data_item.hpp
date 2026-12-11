@@ -25,7 +25,6 @@
 #include <thread>
 #include <type_traits>
 
-#include "concurrency_control/pivot_object.hpp"
 #include "data_buffer.hpp"
 #include "lock/impl/readers_writers_lock.hpp"
 #include "types/transaction_id.hpp"
@@ -36,7 +35,6 @@ namespace LineairDB {
 struct DataItem {
   std::atomic<TransactionId> transaction_id;
   DataBuffer buffer;  // empty: the key is absent ("uninitialized")
-  std::atomic<NWRPivotObject> pivot_object;         // for NWR
   Lock::ReadersWritersLockBO readers_writers_lock;  // for 2PL
   std::atomic<EpochNumber> dirty_epoch{0};
   // Set once the key's insertion into the range index has been registered
@@ -57,14 +55,12 @@ struct DataItem {
   size_t size() const { return buffer.size(); }
   bool IsInitialized() const { return !buffer.IsEmpty(); }
 
-  DataItem() : transaction_id(0), pivot_object(NWRPivotObject()) {}
+  DataItem() : transaction_id(0) {}
   DataItem(const std::byte* v, size_t s, TransactionId tid = 0)
-      : transaction_id(tid), pivot_object(NWRPivotObject()) {
+      : transaction_id(tid) {
     Reset(v, s);
   }
-  DataItem(const DataItem& rhs)
-      : transaction_id(rhs.transaction_id.load()),
-        pivot_object(NWRPivotObject()) {
+  DataItem(const DataItem& rhs) : transaction_id(rhs.transaction_id.load()) {
     buffer.Reset(rhs.buffer);
   }
   // Copies rhs's version and value. Used both to take an optimistic copy of

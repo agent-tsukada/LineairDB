@@ -22,7 +22,6 @@
 - The basic operations are read(key), write(key, value), ExecuteTransaction(procedure, callback).
 - Changes in a transaction for multiple key-value pairs are made with atomicity and durability.
 - Concurrent transactions are processed with strict serializability.
-- In contended write-heavy workloads, high scalability for many-core CPUs is provided.
 
 ### Notes
 
@@ -97,7 +96,7 @@ doxygen
 
 and open `docs/build/html/index.html`.
 
-Technical detail of concurrency control protocols such as SiloNWR is also available in the research paper [at this link](https://arxiv.org/abs/1904.08119).
+The NWR concurrency control protocol (SiloNWR), which earlier versions provided and the benchmark results below were measured with, is described in the research paper [at this link](https://arxiv.org/abs/1904.08119).
 The project roadmap is [here](./docs/roadmap.md).
 
 ### Benchmark Results
@@ -121,9 +120,9 @@ This benchmark is executed in the following environments:
 
 <img src=./docs/image/epoch1000.json.png width=400px/>
 
-SiloNWR, our novel concurrency control protocol, achieves excellent performance over 10 Million transaction per seconds (TPS) by omitting transactions without exclusive lockings.
+These results were measured with SiloNWR, which achieved over 10 Million transaction per seconds (TPS) by omitting transactions without exclusive lockings.
 Note that YCSB-A has an operation ratio of Read 50% and (Blind) Write 50%; that is, this is a fairly favorable setting for NWR-protocols.
-If your use case is such a blind write-intensive, then LineairDB can be a great solution.
+SiloNWR has since been removed: as implemented, its omission of blind writes could commit histories that no serial order explains, and could lose a write already reported as committed after another transaction aborted. The default protocol is now Silo; two-phase locking (`TwoPhaseLocking`) is also provided.
 
 ### Contributing
 

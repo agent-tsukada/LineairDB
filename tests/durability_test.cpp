@@ -596,5 +596,4 @@ TEST_P(DurabilityTest, ShortLivedThreadsDoNotBlockEpochAdvancement) {
 INSTANTIATE_TEST_SUITE_P(
     ConcurrencyControlProtocols, DurabilityTest,
     ::testing::Values(LineairDB::Config::ConcurrencyControl::Silo,
-                      LineairDB::Config::ConcurrencyControl::SiloNWR,
                       LineairDB::Config::ConcurrencyControl::TwoPhaseLocking));

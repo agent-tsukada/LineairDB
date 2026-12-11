@@ -53,16 +53,16 @@ struct Config {
    */
   size_t epoch_duration_ms = 40;
 
-  enum ConcurrencyControl { Silo, SiloNWR, TwoPhaseLocking };
+  enum ConcurrencyControl { Silo, TwoPhaseLocking };
   /**
    * @brief
    * Set a concurrency control algorithm.
    * See LineairDB::Config::ConcurrencyControl for the enum options of this
    * configuration.
    *
-   * Default: SiloNWR
+   * Default: Silo
    */
-  ConcurrencyControl concurrency_control_protocol = SiloNWR;
+  ConcurrencyControl concurrency_control_protocol = Silo;
 
   enum Logger { ThreadLocalLogger };
   /**
