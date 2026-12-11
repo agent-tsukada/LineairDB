@@ -49,7 +49,26 @@ Logger::Logger(const Config& config)
                                         "/durable_epoch.working.json"),
       WorkingDir(config.work_dir),
       durable_epoch_(0) {
-  std::filesystem::create_directory(config.work_dir);
+  // A name created here must itself be durable before anything relies on
+  // it: an fsync of a file does not make its directory entry durable, and
+  // after a power loss the work directory, or the durable epoch file in it,
+  // could be gone though every record was synced (the durable epoch would
+  // then be read as 0, and every acknowledged commit lost).
+  auto sync_directory = [](const std::filesystem::path& dir) {
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0 || fsync(fd) != 0) {
+      SPDLOG_ERROR("Fail to sync directory {}, errno: {}", dir.string(), errno);
+      exit(1);
+    }
+    close(fd);
+  };
+  auto work_dir = std::filesystem::absolute(config.work_dir).lexically_normal();
+  if (work_dir.filename().empty()) work_dir = work_dir.parent_path();
+  if (std::filesystem::create_directory(work_dir)) {
+    sync_directory(work_dir.parent_path());
+  }
+  const bool durable_epoch_file_existed =
+      std::filesystem::exists(DurableEpochNumberFileName);
   durable_epoch_fd_ =
       open(DurableEpochNumberFileName.c_str(), O_RDWR | O_CREAT, 0644);
   if (durable_epoch_fd_ < 0) {
@@ -57,6 +76,7 @@ Logger::Logger(const Config& config)
                  DurableEpochNumberFileName, errno);
     exit(1);
   }
+  if (!durable_epoch_file_existed) sync_directory(work_dir);
   LineairDB::Util::SetUpSPDLog();
   switch (config.logger) {
     case Config::Logger::ThreadLocalLogger:
