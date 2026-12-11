@@ -93,8 +93,11 @@ bool ThreadPool::Enqueue(std::function<void()>&& job) {
   return queue.enqueue(job);
 }
 
+// Refused only after Shutdown(): StopAcceptingTransactions() stops
+// transactions, while these jobs (log flushes, callbacks) are the database's
+// own, and a database being closed still needs them.
 bool ThreadPool::EnqueueForAllThreads(std::function<void()>&& job) {
-  if (stop_.load(std::memory_order_acquire)) return false;
+  if (shutdown_.load(std::memory_order_acquire)) return false;
   for (auto& queue : no_steal_queues_) {
     while (!queue.enqueue(job)) {
     };

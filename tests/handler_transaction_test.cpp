@@ -177,7 +177,54 @@ TEST_F(HandlerTransactionTest, RequestCallbacksWaitsForDurability) {
     db_->RequestCallbacks();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  ASSERT_FALSE(called.load());
+  const bool called_before_closing = called.load();
+  // Closing the database writes a final checkpoint, and then runs the
+  // callback; `called` must outlive it.
+  db_.reset(nullptr);
+  ASSERT_FALSE(called_before_closing);
+  ASSERT_TRUE(called.load());
+}
+
+TEST_F(HandlerTransactionTest, CallbacksRunWhenTheDatabaseIsClosed) {
+  // With checkpoints only, a callback waits for a checkpoint; closing the
+  // database writes a final one, which holds every committed transaction, so
+  // their callbacks run before the destructor returns. (They were destroyed
+  // unrun: Fence() in the destructor skips the callbacks, and the jobs that
+  // run them were refused once the pool stopped taking transactions.)
+  db_.reset(nullptr);
+  std::filesystem::remove_all(config_.work_dir);
+  LineairDB::Config config;
+  config.durability = LineairDB::Config::DurabilityStrategy::Checkpoint;
+  config.checkpoint_period = 3600 * 1000;  // no round within the test
+  config.enable_recovery = false;
+  db_ = std::make_unique<LineairDB::Database>(config);
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("bob", 1);
+    ASSERT_TRUE(db_->EndTransaction(tx, [](auto) {}));
+  }
+  db_->WaitForCheckpoint();
+
+  std::atomic<int> handler_calls{0}, pool_calls{0};
+  std::atomic<bool> all_committed{true};
+  {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("alice", 1);
+    ASSERT_TRUE(db_->EndTransaction(tx, [&](auto status) {
+      if (status != LineairDB::TxStatus::Committed) all_committed = false;
+      handler_calls++;
+    }));
+  }
+  db_->ExecuteTransaction(
+      [](LineairDB::Transaction& tx) { tx.Write<int>("carol", 1); },
+      [&](auto status) {
+        if (status != LineairDB::TxStatus::Committed) all_committed = false;
+        pool_calls++;
+      });
+  db_.reset(nullptr);
+  ASSERT_EQ(handler_calls.load(), 1);
+  ASSERT_EQ(pool_calls.load(), 1);
+  ASSERT_TRUE(all_committed.load());
 }
 
 TEST_F(HandlerTransactionTest,

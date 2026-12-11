@@ -81,6 +81,17 @@ class Database::Impl {
     epoch_framework_.Sync();
     checkpoint_manager_.Stop();
     epoch_framework_.Stop();
+    if (!checkpoint_manager_.IsWAL() && checkpoint_manager_.IsCheckpoint()) {
+      // Fence() above did not wait for the callbacks: under checkpoints
+      // alone they wait for a checkpoint, and the next one could be a period
+      // away. The final checkpoint, written by Stop() above, holds every
+      // committed transaction, so their callbacks run now. (They were
+      // destroyed unrun.)
+      const EpochNumber durable = DurableEpoch();
+      thread_pool_.EnqueueForAllThreads(
+          [&, durable]() { callback_manager_.ExecuteCallbacks(durable); });
+      callback_manager_.WaitForAllCallbacksToBeExecuted();
+    }
     while (!thread_pool_.IsEmpty()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
