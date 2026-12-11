@@ -125,19 +125,56 @@ bool PrecisionLockingIndex::Insert(const std::string_view key,
   return true;
 };
 
+// A registration checks the predicate list and then the pins, holding plock_
+// shared throughout, so the manager cannot drop a predicate in between. A
+// pin is made while the scanning thread is still online at the scan's epoch,
+// so before the manager can drop the scan's predicate; a registration that
+// finds the predicate gone therefore sees the pin.
+void PrecisionLockingIndex::Pin(const std::string_view begin,
+                                const std::optional<std::string_view> end,
+                                const TransactionIdentifier owner) {
+  auto* slot = pins_.Get();
+  std::lock_guard<std::mutex> guard(slot->latch);
+  if (slot->owner != owner) slot->predicates.clear();
+  slot->owner = owner;
+  slot->predicates.emplace_back(begin, end, owner);
+}
+
+void PrecisionLockingIndex::Unpin(const TransactionIdentifier owner) {
+  auto* slot = pins_.Get();
+  std::lock_guard<std::mutex> guard(slot->latch);
+  if (slot->owner != owner) return;
+  slot->owner = 0;
+  slot->predicates.clear();
+}
+
 bool PrecisionLockingIndex::IsInPredicateSet(
     const std::string_view key, const TransactionIdentifier owner) {
+  auto covers = [&](const Predicate& predicate) {
+    // Skip predicates from the same transaction (self-conflict)
+    if (owner != 0 && predicate.owner == owner) return false;
+    const bool is_after_begin = predicate.begin <= key;
+    const bool is_before_end =
+        predicate.end.has_value() ? key <= predicate.end.value() : true;
+    return is_after_begin && is_before_end;
+  };
   for (auto it = predicate_list_.begin(); it != predicate_list_.end(); it++) {
     for (const auto& predicate : it->second) {
-      // Skip predicates from the same transaction (self-conflict)
-      if (owner != 0 && predicate.owner == owner) continue;
-      const bool is_after_begin = predicate.begin <= key;
-      const bool is_before_end =
-          predicate.end.has_value() ? key <= predicate.end.value() : true;
-      if (is_after_begin && is_before_end) return true;
+      if (covers(predicate)) return true;
     }
   }
-  return false;
+  bool pinned = false;
+  pins_.ForEach([&](PinSlot* slot) {
+    if (pinned) return;
+    std::lock_guard<std::mutex> guard(slot->latch);
+    for (const auto& predicate : slot->predicates) {
+      if (covers(predicate)) {
+        pinned = true;
+        return;
+      }
+    }
+  });
+  return pinned;
 }
 
 bool PrecisionLockingIndex::IsOverlapWithInsertion(

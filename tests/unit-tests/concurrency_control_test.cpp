@@ -351,6 +351,41 @@ TEST_P(ConcurrencyControlTest, BlindWritesAfterAReaderOfTheOldAndTheNew) {
   }
 }
 
+TEST_P(ConcurrencyControlTest, ScanThenWriteOfANewKeyInTheRange) {
+  // S scans [a, z] and finds nothing, then writes m (a key never present);
+  // before S commits, W writes m and commits. If both commit, no serial
+  // order explains the outcome: m ends with S's value, which puts S after W,
+  // and then S's scan should have seen W's m. (S's own write registered m,
+  // and W's write, finding m registered, was not checked against S's scan.)
+  constexpr int Rounds = 10;
+  for (int i = 0; i < Rounds; i++) {
+    const std::string p = "scan" + std::to_string(i);
+    const std::string a = p + "a", m = p + "m", z = p + "z";
+    auto& s = db_->BeginTransaction();
+    size_t rows = 0;
+    s.Scan(a, z,
+           [&](std::string_view, const std::pair<const void*, const size_t>) {
+             rows++;
+             return false;
+           });
+    s.Write<int>(m, 1);
+    bool w_committed = false;
+    std::thread w([&]() {
+      auto& tx = db_->BeginTransaction();
+      tx.Write<int>(m, 2);
+      w_committed = db_->EndTransaction(tx, [](auto) {});
+    });
+    w.join();
+    const bool s_committed = db_->EndTransaction(s, [](auto) {});
+    db_->Fence();
+    std::optional<int> final_m;
+    TestHelper::DoTransactions(db_.get(), {[&](LineairDB::Transaction& tx) {
+                                 final_m = tx.Read<int>(m);
+                               }});
+    ASSERT_FALSE(s_committed && w_committed && rows == 0 && final_m == 1);
+  }
+}
+
 TEST_P(ConcurrencyControlTest, ReadInOneTableThenWriteTheSameKeyInAnother) {
   // The same key in two tables is two items. Reading it in one table and
   // then writing it in the other, with no other transaction running, must

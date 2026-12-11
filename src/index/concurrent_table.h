@@ -54,6 +54,11 @@ class ConcurrentTable {
       std::function<bool(std::string_view, DataItem&)> operation);
 
   void WaitForIndexIsLinearizable();
+  // See PrecisionLockingIndex::Pin().
+  void PinPredicate(const std::string_view begin,
+                    const std::optional<std::string_view> end,
+                    const TransactionIdentifier owner);
+  void UnpinPredicates(const TransactionIdentifier owner);
 
  private:
   std::unique_ptr<HashTableWithPrecisionLockingIndex<DataItem>> index_;

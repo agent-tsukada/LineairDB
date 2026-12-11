@@ -87,5 +87,15 @@ void ConcurrentTable::WaitForIndexIsLinearizable() {
   index_->WaitForIndexIsLinearizable();
 }
 
+void ConcurrentTable::PinPredicate(const std::string_view begin,
+                                   const std::optional<std::string_view> end,
+                                   const TransactionIdentifier owner) {
+  index_->PinPredicate(begin, end, owner);
+}
+
+void ConcurrentTable::UnpinPredicates(const TransactionIdentifier owner) {
+  index_->UnpinPredicates(owner);
+}
+
 }  // namespace Index
 }  // namespace LineairDB

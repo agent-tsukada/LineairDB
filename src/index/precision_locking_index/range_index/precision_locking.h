@@ -22,13 +22,17 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "types/definitions.h"
 #include "util/epoch_framework.hpp"
+#include "util/thread_key_storage.h"
 
 namespace LineairDB {
 namespace Index {
@@ -76,6 +80,19 @@ class PrecisionLockingIndex {
                              const TransactionIdentifier owner = 0);
   bool Insert(const std::string_view key,
               const TransactionIdentifier owner = 0);
+
+  /**
+   * @brief Keeps a predicate of owner in force, whatever the epoch, until
+   * Unpin(owner). A scan's predicate is otherwise dropped about two epochs
+   * after the scan, by the epoch of the scanning thread; a transaction pins
+   * its scans' predicates while it is still online at that epoch, before it
+   * goes offline to take its commit epoch, and unpins them once its commit
+   * or abort is done.
+   */
+  void Pin(const std::string_view begin,
+           const std::optional<std::string_view> end,
+           const TransactionIdentifier owner);
+  void Unpin(const TransactionIdentifier owner);
   void WaitForIndexIsLinearizable();
 
  private:
@@ -103,6 +120,16 @@ class PrecisionLockingIndex {
   using ROWEXRangeIndexContainer = std::set<std::string>;
 
   PredicateList predicate_list_;
+  // Pinned predicates (see Pin()), one slot per thread: a thread runs one
+  // transaction at a time, which pins and unpins on its own thread, so
+  // pinning touches no lock shared with other scans. A registration reads
+  // every slot under the slot's mutex.
+  struct PinSlot {
+    std::mutex latch;
+    TransactionIdentifier owner = 0;
+    std::vector<Predicate> predicates;
+  };
+  ThreadKeyStorage<PinSlot> pins_;
   std::shared_mutex plock_;
   InsertionSet insertion_set_;
   std::shared_mutex ulock_;

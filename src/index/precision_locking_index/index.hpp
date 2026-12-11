@@ -127,6 +127,14 @@ class HashTableWithPrecisionLockingIndex {
   void WaitForIndexIsLinearizable() {
     range_index_.WaitForIndexIsLinearizable();
   }
+  void PinPredicate(const std::string_view begin,
+                    const std::optional<std::string_view> end,
+                    const TransactionIdentifier owner) {
+    range_index_.Pin(begin, end, owner);
+  }
+  void UnpinPredicates(const TransactionIdentifier owner) {
+    range_index_.Unpin(owner);
+  }
 
  private:
   MPMCConcurrentSetImpl<T> point_index_;

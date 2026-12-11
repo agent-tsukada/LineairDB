@@ -24,7 +24,9 @@
 
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "concurrency_control/concurrency_control_base.h"
 #include "table/table.h"
@@ -88,6 +90,8 @@ class Transaction::Impl {
   void EnsureCurrentTable();
   bool RegisterInsertion(const std::string_view key, DataItem* item,
                          const std::byte value[], const size_t size);
+  bool IsInOwnScannedRange(const std::string_view key) const;
+  void UnpinScannedRanges();
   bool IsAborted() { return current_status_ == TxStatus::Aborted; };
 
  private:
@@ -102,6 +106,16 @@ class Transaction::Impl {
   ReadSetType read_set_;
   WriteSetType write_set_;
   Table* current_table_;
+
+  // The ranges this transaction has scanned (see RegisterInsertion() and
+  // Precommit()).
+  struct ScannedRange {
+    Table* table;
+    std::string begin;
+    std::optional<std::string> end;
+  };
+  std::vector<ScannedRange> scanned_ranges_;
+  bool predicates_pinned_ = false;
 };
 
 }  // namespace LineairDB

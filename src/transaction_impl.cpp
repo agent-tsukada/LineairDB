@@ -152,16 +152,71 @@ void Transaction::Impl::Write(const std::string_view key,
 // transactions' scans. A conflict aborts this transaction. Writing no value
 // (a deletion) registers nothing: a scan reads every key it lists, and the
 // read's validation sees the deletion.
+//
+// A key this transaction registers inside a range it has itself scanned is
+// read first, into the read set. Its own scan's predicate does not stop it,
+// and once it has registered the key, others write the key without checking
+// the predicates: a writer that then committed before this transaction would
+// be serialized before it, and its value should have been in the scan. The
+// read's validation sees that write. (Read before registering: a writer
+// between the two would itself register, and hit the scan's predicate.)
 bool Transaction::Impl::RegisterInsertion(const std::string_view key,
                                           DataItem* item,
                                           const std::byte value[],
                                           const size_t size) {
   if (value == nullptr || size == 0) return true;
+  if (!item->range_indexed.load(std::memory_order_acquire) &&
+      IsInOwnScannedRange(key)) {
+    auto has = [&](const auto& set) {
+      for (const auto& snapshot : set) {
+        if (snapshot.key == key &&
+            snapshot.table_name == current_table_->GetTableName()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    // Under 2PL a key already in the write set is locked exclusively by this
+    // transaction: no one else writes it before this one ends (and reading it
+    // would fail on that very lock).
+    const bool locked_by_me = config_ref_.concurrency_control_protocol ==
+                                  Config::ConcurrencyControl::TwoPhaseLocking &&
+                              has(write_set_);
+    if (!locked_by_me && !has(read_set_)) {
+      Snapshot snapshot = {key, nullptr, 0, item,
+                           current_table_->GetTableName()};
+      snapshot.data_item_copy = concurrency_control_->Read(key, item);
+      if (IsAborted()) return false;
+      read_set_.emplace_back(std::move(snapshot));
+    }
+  }
   if (current_table_->GetPrimaryIndex().RegisterInsertion(key, item, id_)) {
     return true;
   }
   Abort();
   return false;
+}
+
+bool Transaction::Impl::IsInOwnScannedRange(const std::string_view key) const {
+  for (const auto& range : scanned_ranges_) {
+    if (range.table != current_table_) continue;
+    if (key < range.begin) continue;
+    if (range.end.has_value() && range.end.value() < key) continue;
+    return true;
+  }
+  return false;
+}
+
+void Transaction::Impl::UnpinScannedRanges() {
+  if (!predicates_pinned_) return;
+  std::vector<Table*> tables;
+  for (const auto& range : scanned_ranges_) {
+    if (std::find(tables.begin(), tables.end(), range.table) != tables.end())
+      continue;
+    tables.push_back(range.table);
+    range.table->GetPrimaryIndex().UnpinPredicates(id_);
+  }
+  predicates_pinned_ = false;
 }
 
 void Transaction::Impl::Insert(const std::string_view key,
@@ -261,6 +316,10 @@ const std::optional<size_t> Transaction::Impl::Scan(
     Abort();
     return std::nullopt;
   }
+  scanned_ranges_.push_back({current_table_, std::string(begin),
+                             end.has_value()
+                                 ? std::make_optional(std::string(end.value()))
+                                 : std::nullopt});
 
   // Step 2: Collect keys from write_set
   std::set<std::string> write_set_keys;
@@ -353,14 +412,32 @@ void Transaction::Impl::Abort() {
     concurrency_control_->PostProcessing(TxStatus::Aborted);
   }
 }
+// A scan's predicate is dropped about two epochs after the scan, by the epoch
+// of the scanning thread (see PrecisionLockingIndex). The commit takes the
+// thread offline to read its commit epoch; a thread delayed there could have
+// its scans' predicates dropped before its commit point, and an insertion
+// they should have stopped could then commit before it, unseen by its scans.
+// So they are pinned here, while this thread is still online at the epoch of
+// the scans (which keeps them in place until now), and unpinned once the
+// commit or the abort is done.
 bool Transaction::Impl::Precommit() {
   if (IsAborted()) return false;
+  for (const auto& range : scanned_ranges_) {
+    range.table->GetPrimaryIndex().PinPredicate(
+        range.begin,
+        range.end.has_value()
+            ? std::make_optional<std::string_view>(range.end.value())
+            : std::nullopt,
+        id_);
+    predicates_pinned_ = true;
+  }
   return concurrency_control_->Precommit();
 }
 
 void Transaction::Impl::PostProcessing(TxStatus status) {
   if (status == TxStatus::Aborted) current_status_ = TxStatus::Aborted;
   concurrency_control_->PostProcessing(status);
+  UnpinScannedRanges();
 }
 
 void Transaction::Impl::EnsureCurrentTable() {
