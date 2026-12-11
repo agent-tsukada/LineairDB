@@ -282,3 +282,48 @@ TEST_F(DatabaseTest, FenceReturnsWhileAnotherThreadKeepsSubmitting) {
   ASSERT_TRUE(fenced_during_load);
   ASSERT_TRUE(mine_at_fence);
 }
+
+TEST_F(DatabaseTest, CallbacksRunWhileThePoolIsSaturated) {
+  // With every pool thread always finding a transaction to run, the jobs
+  // that flush the logs and run the callbacks still run. (They ran only when
+  // a thread's own queue of transactions looked empty: under the WAL the
+  // durable epoch fell behind, and few callbacks ran until the load
+  // stopped.)
+  db_.reset(nullptr);
+  std::filesystem::remove_all(config_.work_dir);
+  LineairDB::Config config;
+  config.max_thread = 2;
+  config.enable_recovery = false;
+  config.durability = LineairDB::Config::DurabilityStrategy::WAL;
+  db_ = std::make_unique<LineairDB::Database>(config);
+
+  std::atomic<int> in_flight{0};
+  std::atomic<uint64_t> done{0}, callbacks{0};
+  std::atomic<bool> stop{false};
+  std::thread client([&]() {
+    for (uint64_t n = 0; !stop.load();) {
+      if (in_flight.load() >= 64) {
+        std::this_thread::yield();
+        continue;
+      }
+      in_flight++;
+      db_->ExecuteTransaction(
+          [&, n](LineairDB::Transaction& tx) {
+            tx.Write<uint64_t>("s" + std::to_string(n % 64), n);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            done++;
+            in_flight--;
+          },
+          [&](auto) { callbacks++; });
+      n++;
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::seconds(2));
+  const uint64_t done_during_load = done.load();
+  const uint64_t callbacks_during_load = callbacks.load();
+  stop.store(true);
+  client.join();
+  db_->Fence();
+  ASSERT_GT(done_during_load, 0u);
+  ASSERT_GE(callbacks_during_load * 2, done_during_load);
+}

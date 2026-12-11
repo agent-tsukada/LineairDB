@@ -137,7 +137,12 @@ void ThreadPool::Dequeue() {
   auto* my_no_steal_queue = &no_steal_queues_[idx];
   auto* selected_queue = my_queue;
 
-  if (my_queue->size_approx() == 0 && my_no_steal_queue->size_approx() != 0) {
+  // The jobs given to every thread (log flushes, callbacks) go first. They
+  // went only when the thread's own work queue looked empty, and a saturated
+  // pool's work queues never do: the durable epoch fell behind and callbacks
+  // waited until the load stopped. They are a few per epoch, so transactions
+  // wait for them for little.
+  if (my_no_steal_queue->size_approx() != 0) {
     selected_queue = my_no_steal_queue;
   } else {
     // work stealing
