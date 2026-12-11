@@ -82,14 +82,15 @@ void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
   } else {
     for (;;) {
       if (callback_queue.empty()) break;
-      auto& entry = callback_queue.front();
-      if (entry.epoch <= stable_epoch) {
-        entry.callback(TxStatus::Committed);
-        CompletionCounter::Finish(entry.shard);
-        callback_queue.pop();
-      } else {
-        break;
-      }
+      if (callback_queue.front().epoch > stable_epoch) break;
+      // Taken out before it runs, as from the shared queues: a callback may
+      // itself call RequestCallbacks(), which runs this queue again; run in
+      // place, the entry was run twice and then popped from under the outer
+      // loop.
+      Entry entry = std::move(callback_queue.front());
+      callback_queue.pop();
+      entry.callback(TxStatus::Committed);
+      CompletionCounter::Finish(entry.shard);
     }
   }
 }

@@ -19,6 +19,7 @@
 #include <lineairdb/transaction.h>
 #include <lineairdb/tx_status.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -112,6 +113,36 @@ TEST_F(HandlerTransactionTest, IsCommittedIsFalseUnlessCommitted) {
   ASSERT_FALSE(committed_while_running);
   ASSERT_TRUE(aborted);
   ASSERT_FALSE(committed_after_abort);
+}
+
+TEST_F(HandlerTransactionTest, ACallbackMayRequestCallbacks) {
+  // A callback that calls RequestCallbacks() on its pool thread runs the
+  // thread's other ready callbacks, each once. (The queue's front entry was
+  // run in place, so the nested call ran it again and popped it from under
+  // the outer loop: a callback ran twice and the process aborted.)
+  db_.reset(nullptr);
+  std::filesystem::remove_all(config_.work_dir);
+  LineairDB::Config config;
+  config.max_thread = 1;
+  config.enable_recovery = false;
+  config.durability = LineairDB::Config::DurabilityStrategy::None;
+  db_ = std::make_unique<LineairDB::Database>(config);
+
+  constexpr int N = 3;
+  std::array<std::atomic<int>, N> runs{};
+  std::atomic<bool> reentered{false};
+  for (int i = 0; i < N; i++) {
+    db_->ExecuteTransaction(
+        [i](LineairDB::Transaction& tx) {
+          tx.Write<int>("r" + std::to_string(i), i);
+        },
+        [&, i](LineairDB::TxStatus) {
+          runs[i]++;
+          if (!reentered.exchange(true)) db_->RequestCallbacks();
+        });
+  }
+  db_->Fence();
+  for (int i = 0; i < N; i++) ASSERT_EQ(runs[i].load(), 1) << "callback " << i;
 }
 
 TEST_F(HandlerTransactionTest, RequestCallbacksWaitsForDurability) {
