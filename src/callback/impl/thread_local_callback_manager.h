@@ -17,13 +17,11 @@
 #ifndef LINEAIRDB_THREAD_LOCAL_CALLBACK_MANAGER_BASE_H
 #define LINEAIRDB_THREAD_LOCAL_CALLBACK_MANAGER_BASE_H
 
-#include <atomic>
-#include <list>
+#include <deque>
 #include <mutex>
 #include <queue>
 
 #include "callback/callback_manager_base.h"
-#include "concurrentqueue.h"  // moodycamel::concurrentqueue
 #include "types/definitions.h"
 #include "util/completion_counter.h"
 #include "util/thread_key_storage.h"
@@ -53,19 +51,17 @@ class ThreadLocalCallbackManager final : public CallbackManagerBase {
     std::queue<Entry> callback_queue;
   };
 
-  struct WorkStealingQueueNode {
-    moodycamel::ConcurrentQueue<Entry> queue;
+  // The callbacks a thread entrusts to the others (handler transactions),
+  // in the order it queued them, which is the order of their epochs. Any
+  // thread may run them.
+  struct SharedQueue {
+    std::mutex latch;
+    std::deque<Entry> queue;
   };
 
  private:
-  inline WorkStealingQueueNode* GetMyWorkStealingQueue();
-
- private:
   ThreadKeyStorage<ThreadLocalStorageNode> thread_key_storage_;
-  std::list<WorkStealingQueueNode> work_steal_queues_;
-  ThreadKeyStorage<WorkStealingQueueNode*> thread_local_work_steal_queue_;
-  std::mutex list_lock_;
-  std::atomic<size_t> work_steal_queue_size_;
+  ThreadKeyStorage<SharedQueue> shared_queues_;
   // Callbacks queued and run, so that WaitForAllCallbacksToBeExecuted() can
   // wait for a callback taken out of a queue until it has run, not only
   // until the queues look empty.

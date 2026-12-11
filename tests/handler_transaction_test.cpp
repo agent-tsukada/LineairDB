@@ -179,3 +179,51 @@ TEST_F(HandlerTransactionTest, RequestCallbacksWaitsForDurability) {
   }
   ASSERT_FALSE(called.load());
 }
+
+TEST_F(HandlerTransactionTest,
+       CallbacksRunWhilePoolTransactionsKeepCommitting) {
+  // A handler transaction's callback runs while another thread keeps
+  // submitting transactions to the pool, without RequestCallbacks(). (The
+  // callbacks of handler transactions were run only by a pool thread whose
+  // own callbacks were all done, which under such a load is never.)
+  db_.reset(nullptr);
+  std::filesystem::remove_all(config_.work_dir);
+  LineairDB::Config config;
+  config.max_thread = 2;
+  config.enable_recovery = false;
+  db_ = std::make_unique<LineairDB::Database>(config);
+
+  std::atomic<bool> stop{false};
+  std::thread load([&]() {
+    for (uint64_t n = 0; !stop.load(); n++) {
+      db_->ExecuteTransaction(
+          [n](LineairDB::Transaction& tx) {
+            tx.Write<uint64_t>("load" + std::to_string(n % 64), n);
+          },
+          [](auto) {});
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+  std::atomic<bool> called{false};
+  bool committed = false;
+  for (int attempt = 0; attempt < 10 && !committed; attempt++) {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("handler", 1);
+    committed = db_->EndTransaction(tx, [&](auto status) {
+      if (status == LineairDB::TxStatus::Committed) called.store(true);
+    });
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!called.load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool called_during_load = called.load();
+  stop.store(true);
+  load.join();
+  db_->Fence();
+  ASSERT_TRUE(committed);
+  ASSERT_TRUE(called_during_load);
+}

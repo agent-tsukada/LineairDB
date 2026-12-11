@@ -24,19 +24,18 @@ namespace LineairDB {
 
 namespace Callback {
 
-ThreadLocalCallbackManager::ThreadLocalCallbackManager()
-    : work_steal_queue_size_(0) {}
+ThreadLocalCallbackManager::ThreadLocalCallbackManager() {}
 
 void ThreadLocalCallbackManager::Enqueue(
     const LineairDB::Database::CallbackType& callback, EpochNumber epoch,
     bool entrusting) {
   auto* shard = queued_callbacks_.Start();
   if (entrusting) {
-    // The callee thread is not willing to manage this callback.
-    // Enqueue to work-stealing queue.
-    auto* my_work_steal_queue = GetMyWorkStealingQueue();
-    my_work_steal_queue->queue.enqueue({epoch, callback, shard});
-
+    // The callee thread is not willing to manage this callback: any thread
+    // that runs callbacks may run it.
+    auto* shared = shared_queues_.Get();
+    std::lock_guard<std::mutex> guard(shared->latch);
+    shared->queue.push_back({epoch, callback, shard});
   } else {
     // The caller thread manages the callback. Enqueue to thread-local queue.
     auto* my_storage = thread_key_storage_.Get();
@@ -45,74 +44,48 @@ void ThreadLocalCallbackManager::Enqueue(
 }
 // Runs the callbacks of every transaction whose epoch is at most
 // stable_epoch: the caller passes the durable epoch, the largest epoch all of
-// whose transactions are durable. Both queues use the same test, so a
+// whose transactions are durable. Both kinds of queue use the same test, so a
 // transaction is acknowledged at the same point whichever interface ran it.
+//
+// The thread's own queue first, then every shared queue, each time: the
+// shared queues were served only by a thread whose own queue was empty, and
+// under a steady load of pool transactions every pool thread's own queue
+// holds the callbacks of the last epochs, so handler transactions' callbacks
+// waited until the load stopped.
+//
+// An entry is taken out of its queue before it runs: a callback may itself
+// call RequestCallbacks(), which runs the queues again (an own-queue entry
+// run in place was run twice and then popped from under the outer loop).
 void ThreadLocalCallbackManager::ExecuteCallbacks(EpochNumber stable_epoch) {
-  auto* queues = thread_key_storage_.Get();
-  auto& callback_queue = queues->callback_queue;
+  auto& callback_queue = thread_key_storage_.Get()->callback_queue;
+  for (;;) {
+    if (callback_queue.empty()) break;
+    if (callback_queue.front().epoch > stable_epoch) break;
+    Entry entry = std::move(callback_queue.front());
+    callback_queue.pop();
+    entry.callback(TxStatus::Committed);
+    CompletionCounter::Finish(entry.shard);
+  }
 
-  if (callback_queue.empty()) {
-    // my thread-local callback queue is empty.
-    // helping to the jobs on the work-stealing queue.
-    const size_t queue_size = work_steal_queue_size_.load();
-    if (0 == queue_size) return;
-    size_t checked_queue = 0;
-    auto work_steal_queue_itr = work_steal_queues_.begin();
+  shared_queues_.ForEach([stable_epoch](SharedQueue* shared) {
     for (;;) {
-      auto& queue = work_steal_queue_itr->queue;
-
-      for (;;) {
-        if (queue.size_approx() == 0) break;
-        Entry entry;
-        auto dequeued = queue.try_dequeue(entry);
-        if (!dequeued) break;
-        if (entry.epoch <= stable_epoch) {
-          entry.callback(TxStatus::Committed);
-          CompletionCounter::Finish(entry.shard);
-        } else {
-          queue.enqueue(std::move(entry));
-          break;
-        }
+      Entry entry;
+      {
+        std::lock_guard<std::mutex> guard(shared->latch);
+        if (shared->queue.empty()) return;
+        if (shared->queue.front().epoch > stable_epoch) return;
+        entry = std::move(shared->queue.front());
+        shared->queue.pop_front();
       }
-
-      checked_queue++;
-      if (checked_queue == queue_size) break;
-      work_steal_queue_itr++;
-    }
-  } else {
-    for (;;) {
-      if (callback_queue.empty()) break;
-      if (callback_queue.front().epoch > stable_epoch) break;
-      // Taken out before it runs, as from the shared queues: a callback may
-      // itself call RequestCallbacks(), which runs this queue again; run in
-      // place, the entry was run twice and then popped from under the outer
-      // loop.
-      Entry entry = std::move(callback_queue.front());
-      callback_queue.pop();
       entry.callback(TxStatus::Committed);
       CompletionCounter::Finish(entry.shard);
     }
-  }
+  });
 }
 // Waits until every callback queued before the call has run (not only been
 // taken out of its queue).
 void ThreadLocalCallbackManager::WaitForAllCallbacksToBeExecuted() {
   queued_callbacks_.WaitForAllStarted();
-}
-
-ThreadLocalCallbackManager::WorkStealingQueueNode*
-ThreadLocalCallbackManager::GetMyWorkStealingQueue() {
-  auto* my_node = thread_local_work_steal_queue_
-                      .Get<ThreadLocalCallbackManager::WorkStealingQueueNode*>(
-                          []() { return nullptr; });
-  if (nullptr != *my_node) return *my_node;
-
-  std::lock_guard<std::mutex> guard(list_lock_);
-  work_steal_queues_.emplace_back();
-  work_steal_queue_size_.fetch_add(1);
-  *my_node = &work_steal_queues_.back();
-
-  return *my_node;
 }
 
 }  // namespace Callback
