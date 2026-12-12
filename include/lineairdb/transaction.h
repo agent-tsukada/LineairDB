@@ -260,9 +260,10 @@ class Transaction {
    * @param option
    *  Scanning order. The default is ScanOption::Order::ALPHABETICAL.
    * @return std::optional<size_t>
-   *  returns the total number of rows that match the inputted range, if
-   * succeed. Concurrent transactions may aborts this scan operation and returns
-   * std::nullopt_t.
+   *  returns the number of rows given to operation, if succeed: the rows that
+   * match the inputted range, up to and including the one at which operation
+   * returned true. Concurrent transactions may aborts this scan operation and
+   * returns std::nullopt_t.
    *
    */
   const std::optional<size_t> Scan(

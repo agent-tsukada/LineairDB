@@ -68,13 +68,19 @@ class Database {
    * @param[out] commit_clbk A callback function accepts a result (Committed or
    * Aborted) of this transaction.
    * @param[out] precommit_clbk A callback function accepts a result
-   * (Precommitted or Aborted) of this transaction.
+   * (Committed or Aborted) of this transaction. Committed here means
+   * pre-committed: the concurrency control has decided to commit the
+   * transaction.
    * Note that pre-committed transactions have not been committed. Since the
    * recovery log has not been persisted, this transaction may be aborted. The
    * callback is good for describing  transaction dependencies. If a transaction
    * is aborted, it is guaranteed that the other  transactions, that are
    executed
    * after checking the pre-commit of the transaction, will abort.
+   * precommit_clbk runs on the thread pool's thread that ran proc, before
+   * commit_clbk is queued. It must not run a transaction through
+   * BeginTransaction() and EndTransaction(): EndTransaction() takes that
+   * thread out of the epoch framework, and commit_clbk would never run.
    */
   void ExecuteTransaction(
       ProcedureType proc, CallbackType commit_clbk,
@@ -133,8 +139,8 @@ class Database {
    * WaitForCheckpoint
    * Waits for the completion of the next checkpoint.
    * Note that this method may take longer than the time specified in
-   * `LineairDB::Config.checkpoint_period (default value: 30 seconds)` in the
-   * worst cases. When the WAL (logging) is disabled and durability is
+   * `LineairDB::Config.checkpoint_period (default value: 5000 milliseconds)`
+   * in the worst cases. When the WAL (logging) is disabled and durability is
    * guaranteed by only checkpointing, this interface is preferable; it ensures
    *that the currently active transactions are durable.
    */
