@@ -131,6 +131,10 @@ class Database {
    * of the ExecuteTransaction functions. If you know some dependency of
    * transactions (e.g., database population), use this method to order
    * them. Thread-safe.
+   * Fence() must not be called inside a transaction procedure, a pre-commit
+   * callback or a commit callback, nor between BeginTransaction() and
+   * EndTransaction() on the calling thread: it would wait for that
+   * transaction or callback itself, and never return.
    */
   void Fence() const noexcept;
 
