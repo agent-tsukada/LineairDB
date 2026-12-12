@@ -296,6 +296,9 @@ const std::optional<size_t> Transaction::Impl::Scan(
                        const std::pair<const void*, const size_t>)>
         operation,
     Transaction::ScanOption option) {
+  // An aborted transaction scans nothing (and registers no predicate that
+  // would make others abort), as its other operations do nothing.
+  if (IsAborted()) return std::nullopt;
   EnsureCurrentTable();
 
   // Note: In this Scan implementation, nullptr indicates that the key is
@@ -402,7 +405,11 @@ const std::optional<size_t> Transaction::Impl::Scan(
   // TODO: we now only consider the insertion, but we should consider the case
   // for deletions in write_set, when the lineairdb supports delete operation as
   // the public interface of transaction.h.
-  return process_keys_in_order(ordered_keys);
+  const auto count = process_keys_in_order(ordered_keys);
+  // The read of the last key can abort the transaction (under 2PL, when its
+  // lock is taken); the check at the next key does not come.
+  if (IsAborted()) return std::nullopt;
+  return count;
 };
 
 void Transaction::Impl::Abort() {

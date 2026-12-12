@@ -386,6 +386,69 @@ TEST_P(ConcurrencyControlTest, ScanThenWriteOfANewKeyInTheRange) {
   }
 }
 
+TEST_P(ConcurrencyControlTest, ScanReturnsNulloptWhenItsLastReadAborts) {
+  // Under 2PL the read of the last key of the range fails on the lock that
+  // another transaction holds, and the scanning transaction aborts. Scan()
+  // returned the count of the keys before it, not std::nullopt.
+  TestHelper::DoTransactions(db_.get(), {[](LineairDB::Transaction& tx) {
+                               tx.Write<int>("last_a", 1);
+                               tx.Write<int>("last_b", 2);
+                             }});
+  db_->Fence();
+  std::atomic<bool> locked{false};
+  std::atomic<bool> release{false};
+  std::thread holder([&]() {
+    auto& tx = db_->BeginTransaction();
+    tx.Write<int>("last_b", 3);  // under 2PL, takes last_b's lock
+    locked.store(true);
+    while (!release.load()) std::this_thread::yield();
+    db_->EndTransaction(tx, [](auto) {});
+  });
+  while (!locked.load()) std::this_thread::yield();
+  auto& s = db_->BeginTransaction();
+  const auto rows =
+      s.Scan("last_a", "last_b",
+             [](std::string_view, const std::pair<const void*, const size_t>) {
+               return false;
+             });
+  const bool aborted = s.IsAborted();
+  db_->EndTransaction(s, [](auto) {});
+  release.store(true);
+  holder.join();
+  if (GetParam() == LineairDB::Config::ConcurrencyControl::TwoPhaseLocking) {
+    ASSERT_TRUE(aborted);
+  }
+  if (aborted) {
+    ASSERT_EQ(rows, std::nullopt);
+  } else {
+    ASSERT_EQ(rows, std::optional<size_t>(2));
+  }
+}
+
+TEST_P(ConcurrencyControlTest, ScanByAnAbortedTransactionReturnsNullopt) {
+  // An aborted transaction's Scan() of a range without keys returned 0, and
+  // left its range in the index, so that an insertion into the range by
+  // another transaction aborted.
+  auto& tx = db_->BeginTransaction();
+  tx.Abort();
+  const auto rows =
+      tx.Scan("aborted_a", "aborted_z",
+              [](std::string_view, const std::pair<const void*, const size_t>) {
+                return false;
+              });
+  db_->EndTransaction(tx, [](auto) {});
+  ASSERT_EQ(rows, std::nullopt);
+
+  bool inserted = false;
+  std::thread other([&]() {
+    auto& in = db_->BeginTransaction();
+    in.Insert<int>("aborted_m", 1);
+    inserted = db_->EndTransaction(in, [](auto) {});
+  });
+  other.join();
+  ASSERT_TRUE(inserted);
+}
+
 TEST_P(ConcurrencyControlTest, ReadInOneTableThenWriteTheSameKeyInAnother) {
   // The same key in two tables is two items. Reading it in one table and
   // then writing it in the other, with no other transaction running, must
