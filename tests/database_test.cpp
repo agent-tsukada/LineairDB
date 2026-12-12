@@ -19,6 +19,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <thread>
@@ -281,6 +283,39 @@ TEST_F(DatabaseTest, FenceReturnsWhileAnotherThreadKeepsSubmitting) {
   fencer.join();
   ASSERT_TRUE(fenced_during_load);
   ASSERT_TRUE(mine_at_fence);
+}
+
+TEST_F(DatabaseTest, WaitForCheckpointReturnsWhenNoCheckpointIsTaken) {
+  // Under None and WAL no checkpoint is taken: WaitForCheckpoint() returns
+  // at once. (It waited forever for the completed checkpoint's epoch to
+  // change.)
+  for (const auto durability : {LineairDB::Config::DurabilityStrategy::None,
+                                LineairDB::Config::DurabilityStrategy::WAL}) {
+    db_.reset();
+    std::filesystem::remove_all(config_.work_dir);
+    config_.durability = durability;
+    db_ = std::make_unique<LineairDB::Database>(config_);
+    TestHelper::DoTransactions(
+        db_.get(), {[](LineairDB::Transaction& tx) { tx.Write<int>("k", 1); }});
+
+    std::atomic<bool> returned{false};
+    std::thread waiter([&]() {
+      db_->WaitForCheckpoint();
+      returned.store(true);
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!returned.load()) {
+      // The waiter cannot be joined, nor the database destroyed under it.
+      std::fprintf(stderr, "WaitForCheckpoint() did not return\n");
+      std::fflush(stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+    waiter.join();
+  }
 }
 
 TEST_F(DatabaseTest, CallbacksRunWhileThePoolIsSaturated) {

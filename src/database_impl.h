@@ -326,6 +326,9 @@ class Database::Impl {
   }
 
   void WaitForCheckpoint() {
+    // Under None and WAL no checkpoint is ever taken: there is none to wait
+    // for (the completed epoch would never change).
+    if (!checkpoint_manager_.IsCheckpoint()) return;
     const auto start = checkpoint_manager_.GetCheckpointCompletedEpoch();
     Util::RetryWithExponentialBackoff([&]() {
       const auto current = checkpoint_manager_.GetCheckpointCompletedEpoch();

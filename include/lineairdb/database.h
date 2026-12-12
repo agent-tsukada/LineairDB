@@ -143,6 +143,8 @@ class Database {
    * in the worst cases. When the WAL (logging) is disabled and durability is
    * guaranteed by only checkpointing, this interface is preferable; it ensures
    *that the currently active transactions are durable.
+   * Returns at once when the durability strategy takes no checkpoints (None or
+   * WAL).
    */
   void WaitForCheckpoint() const noexcept;
 
