@@ -147,6 +147,7 @@ class CPRManager {
 
   void IncrementalWorkerLoop();
   void WriteRemainingDirtyEntries();
+  void DiscardDirtyEntries();
 
   void CompactorLoop();
   void RunCompaction();

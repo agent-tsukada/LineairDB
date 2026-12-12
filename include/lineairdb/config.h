@@ -137,12 +137,16 @@ struct Config {
   /**
    * @brief
    * If true, CPR durability strategy executes a final checkpoint during
-   * database destruction. If false, it simulates an unclean shutdown/crash on
-   * destruction (does not write a final checkpoint).
+   * database destruction: every transaction committed before then is
+   * durable, and its commit callback runs. If false, it simulates an unclean
+   * shutdown/crash on destruction (does not write a final checkpoint): under
+   * Checkpoint the transactions after the last checkpoint are lost and their
+   * commit callbacks never run; under CheckpointAndWAL the WAL still holds
+   * the transactions whose callbacks ran. Meant for tests.
    *
-   * Default: false
+   * Default: true
    */
-  bool enable_graceful_shutdown_checkpoint = false;
+  bool enable_graceful_shutdown_checkpoint = true;
 
   /**
    * @brief

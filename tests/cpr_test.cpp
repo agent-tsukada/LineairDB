@@ -21,9 +21,12 @@
 #include <lineairdb/transaction.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -378,6 +381,90 @@ static IncrementalFileInfo GetIncrementalFileStats(const std::string& dir) {
     }
   }
   return {count, size};
+}
+
+// Opens the database again with recovery, and reads key: nullopt if absent.
+static std::optional<int> ReadAfterRecovery(
+    LineairDB::Config config, std::unique_ptr<LineairDB::Database>& db,
+    const std::string& key) {
+  config.enable_recovery = true;
+  config.enable_graceful_shutdown_checkpoint = true;
+  config.checkpoint_period = 0;  // Fence() below waits for the callbacks
+  db = std::make_unique<LineairDB::Database>(config);
+  std::optional<int> result;
+  db->ExecuteTransaction(
+      [&](LineairDB::Transaction& tx) {
+        auto res = tx.Read<int>(key);
+        if (res.has_value()) result = res.value();
+      },
+      [](LineairDB::TxStatus) {}, std::nullopt);
+  db->Fence();
+  return result;
+}
+
+// Commits one write and waits up to ten seconds for its commit callback.
+static bool CommitAndWaitForCallback(LineairDB::Database& db,
+                                     const std::string& key, int value) {
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  db.ExecuteTransaction(
+      [key, value](LineairDB::Transaction& tx) { tx.Write<int>(key, value); },
+      [done](LineairDB::TxStatus status) {
+        if (status == LineairDB::TxStatus::Committed) done->store(true);
+      },
+      std::nullopt);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!done->load() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return done->load();
+}
+
+TEST_F(CPRTest, ClosingWithoutTheFinalCheckpointActsAsACrash) {
+  // With enable_graceful_shutdown_checkpoint false, closing writes no final
+  // checkpoint: a write after the last checkpoint is lost, as in a crash,
+  // and its commit callback never runs. (The flag was read nowhere: closing
+  // always wrote the final checkpoint.)
+  db_.reset();
+  std::filesystem::remove_all(config_.work_dir);
+  config_.checkpoint_period = 3600 * 1000;  // after the first round, no other
+  config_.enable_graceful_shutdown_checkpoint = false;
+  db_ = std::make_unique<LineairDB::Database>(config_);
+
+  // The first write starts a round at once; its callback runs when the
+  // round's checkpoint is written.
+  ASSERT_TRUE(CommitAndWaitForCallback(*db_, "first", 1));
+  // Not Fence(): under Checkpoint it waits for the callback, which waits for
+  // the next checkpoint, an hour away. Closing waits for the transaction.
+  std::atomic<bool> second_callback{false};
+  db_->ExecuteTransaction(
+      [](LineairDB::Transaction& tx) { tx.Write<int>("second", 2); },
+      [&](LineairDB::TxStatus) { second_callback.store(true); }, std::nullopt);
+  db_.reset();
+  EXPECT_FALSE(second_callback.load());
+
+  EXPECT_EQ(ReadAfterRecovery(config_, db_, "first"), std::optional<int>(1));
+  db_.reset();
+  EXPECT_EQ(ReadAfterRecovery(config_, db_, "second"), std::nullopt);
+}
+
+TEST_F(CPRTest, ClosingWithoutTheFinalCheckpointKeepsWhatTheLogHolds) {
+  // Under CheckpointAndWAL, closing without the final checkpoint still
+  // keeps every transaction whose commit callback ran: the WAL holds it.
+  db_.reset();
+  std::filesystem::remove_all(config_.work_dir);
+  config_.durability = LineairDB::Config::DurabilityStrategy::CheckpointAndWAL;
+  config_.checkpoint_period = 3600 * 1000;
+  config_.enable_graceful_shutdown_checkpoint = false;
+  db_ = std::make_unique<LineairDB::Database>(config_);
+
+  ASSERT_TRUE(CommitAndWaitForCallback(*db_, "first", 1));
+  ASSERT_TRUE(CommitAndWaitForCallback(*db_, "second", 2));
+  db_.reset();
+
+  EXPECT_EQ(ReadAfterRecovery(config_, db_, "first"), std::optional<int>(1));
+  db_.reset();
+  EXPECT_EQ(ReadAfterRecovery(config_, db_, "second"), std::optional<int>(2));
 }
 
 class CPRCompactionTest : public CPRTest {

@@ -504,7 +504,24 @@ void CPRManager::IncrementalWorkerLoop() {
     // not here (see its comment).
     WriteDeltaCheckpoint(cp_epoch, false);
   }
-  WriteRemainingDirtyEntries();
+  // Without the final checkpoint, closing acts as a crash (see
+  // Config::enable_graceful_shutdown_checkpoint).
+  if (config_.enable_graceful_shutdown_checkpoint) {
+    WriteRemainingDirtyEntries();
+  } else {
+    DiscardDirtyEntries();
+  }
+}
+
+void CPRManager::DiscardDirtyEntries() {
+  tls_.ForEach([](DirtySet* ds) {
+    DirtyEntry* chain = ds->head.exchange(nullptr, std::memory_order_acquire);
+    while (chain != nullptr) {
+      DirtyEntry* next = chain->next;
+      delete chain;
+      chain = next;
+    }
+  });
 }
 
 void CPRManager::WriteRemainingDirtyEntries() {
